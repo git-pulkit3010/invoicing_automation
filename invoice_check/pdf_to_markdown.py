@@ -48,7 +48,13 @@ except ImportError:
     try:
         import fitz as pymupdf  # type: ignore
     except ImportError:
-        sys.exit("PyMuPDF is required:  pip install pymupdf")
+        pymupdf = None  # type: ignore
+
+def _need_pymupdf():
+    """PyMuPDF is only needed to read PDFs, so the rest of the CLI works without it."""
+    if pymupdf is None:
+        raise ImportError("PyMuPDF is required:  pip install pymupdf")
+    return pymupdf
 
 
 # --------------------------------------------------------------------------- #

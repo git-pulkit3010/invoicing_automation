@@ -10,8 +10,6 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-import pymupdf
-
 from . import pdf_to_markdown
 from .common import sha256
 
@@ -19,6 +17,7 @@ MIN_TEXT_CHARS = 40     # less than this on every page = treat as scanned
 
 
 def convert_folder(invoices_dir: Path, out_dir: Path) -> dict:
+    import pymupdf                      # imported here so the rest of the CLI works without it
     md_dir = out_dir / "md"
     md_dir.mkdir(parents=True, exist_ok=True)
     manifest = {}
@@ -48,6 +47,7 @@ def convert_folder(invoices_dir: Path, out_dir: Path) -> dict:
 
 def render_pages(pdf: Path, out_dir: Path, dpi: int = 110) -> list[Path]:
     """PNG per page, for scanned invoices the agent has to read visually."""
+    import pymupdf
     out_dir.mkdir(parents=True, exist_ok=True)
     paths = []
     doc = pymupdf.open(pdf)

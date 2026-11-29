@@ -19,7 +19,6 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Optional
 
-import pymupdf
 
 from .common import name_tokens, parse_date, sha256, to_decimal
 from . import db
@@ -111,6 +110,7 @@ def _rate(raw: str) -> tuple[Optional[str], Optional[Decimal], Optional[str]]:
 
 
 def parse_work_order(path: Path) -> dict:
+    import pymupdf
     doc = pymupdf.open(path)
     try:
         rows = _rows(doc)
