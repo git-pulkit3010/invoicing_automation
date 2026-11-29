@@ -78,9 +78,24 @@ Warnings, which don't change the verdict:
 
 ## Setup
 
+The same on Windows, macOS and Linux - only the way the virtual environment is activated differs.
+
 ```bash
-python -m venv .venv && .venv/bin/pip install -r requirements.txt
+python -m venv .venv
 ```
+
+- **Windows (PowerShell):** `.\.venv\Scripts\Activate.ps1`
+- **Windows (cmd):** `.venv\Scripts\activate.bat`
+- **macOS / Linux:** `source .venv/bin/activate`
+
+Then:
+
+```bash
+python -m pip install -r requirements.txt
+```
+
+Every command below is `python -m invoice_check …`, run with that environment active. The paths are
+yours to choose: nothing is hardcoded, see "Where things live (every OS)" below.
 
 ## Commands
 
@@ -119,12 +134,13 @@ It creates this layout and checks it every 5 seconds:
 
 ```
 shared/invoice-check/
-  inbox/timesheets/     drop the month's ATT Time Report (.xlsx)  -> loaded into the database
+  inbox/timesheets/     drop the month's ATT Time Report (.xlsx/.xlsm/.xls) -> loaded into the database
   inbox/work_orders/    drop new or renewed work orders (.pdf)    -> added to the database
   inbox/invoices/       drop invoices (.pdf)                      -> checked as one batch
   reports/              <run>_<month>.xlsx for every batch        <- open this
   runs/<run>/           Markdown, extractions, agent logs, report.md/.csv/.json
   processed/            originals, moved here once handled
+  watcher_state.json    what was checked and against which data
   watcher.log           what happened and when
 ```
 
@@ -134,6 +150,12 @@ shared/invoice-check/
   Invoices wait in the inbox (with a note in the log) until a timesheet has been loaded.
 - Invoices dropped together become one batch and one report. Each batch: the rules pass, then the agent
   for the invoices the rules can't settle (in parallel), then the decision and the Excel report.
+- **An updated timesheet or a new work order re-checks the earlier invoices.** The watcher remembers which
+  data each invoice was decided with (`watcher_state.json`); when that data changes, those invoices are
+  checked again and a fresh report is written. This is what makes "drop in a corrected Excel" work:
+  the verdict changes instead of staying stale. Turn it off with `--no-recheck`.
+- Work orders that link to exactly one ATT ID are confirmed automatically. Anything ambiguous (two people
+  with the same name, no match) is left unconfirmed for a person to look at, with a warning in the report.
 - The agent is Claude Code, headless, on the Haiku model, allowed only to read and write files:
   `claude -p --model haiku --add-dir {work} --allowedTools Read,Write -- {prompt}`. Change it with
   `--agent-cmd` (`{prompt}` and `{work}` are filled in), or use `--no-agent`. Claude Code must be signed in on
@@ -142,13 +164,61 @@ shared/invoice-check/
   REVIEW_REQUIRED, "could not be read automatically". Nothing is guessed, and the log and
   `runs/<run>/agent_logs/` say why.
 - Options: `--month 2026-10` (default: newest loaded timesheet), `--interval`, `--settle`, `--agent-workers`
-  (default 4), `--agent-timeout` (default 600 s), `--record`, and `--once` (handle what's waiting, then exit).
+  (default 4), `--agent-timeout` (default 600 s), `--record`, `--no-recheck`, and `--once`
+  (handle what's waiting, then exit).
 
-To keep it running:
-- **Linux:** a systemd service with `ExecStart=/path/.venv/bin/python -m invoice_check watch /path/shared/invoice-check`
+### The agent is any program, on any OS
+
+The agent is a command line program that reads a prompt and writes a JSON file. The default is Claude Code,
+but `--agent-cmd` (or `agent_cmd` in the config file) takes any command:
+
+| Placeholder | Filled with |
+| --- | --- |
+| `{prompt}` | the prompt for that invoice |
+| `{work}` | the run folder for that batch |
+| `{project}` | the folder the code is in |
+
+The command is found with `shutil.which`, so it works the same on Windows (`claude.cmd` is looked up as
+`claude.cmd`), macOS and Linux. The prompt is also written to the agent's stdin, so a program that doesn't
+take a prompt as an argument works too.
+
+### Where things live (every OS)
+
+Nothing is hardcoded. `python -m invoice_check config` prints the resolved settings:
+
+```bash
+python -m invoice_check config                # show where everything is
+python -m invoice_check config --write        # write an editable config file
+```
+
+| Setting | Meaning | Default |
+| --- | --- | --- |
+| `db` | the SQLite database | Windows `%LOCALAPPDATA%\invoice-check\recon.db`, macOS `~/Library/Application Support/invoice-check/recon.db`, Linux `~/.local/share/invoice-check/recon.db` |
+| `root` | the folder to watch | the same folder, plus `watch` |
+| `agent_cmd` | the agent command | Claude Code headless |
+| `interval`, `settle` | seconds between scans / before a file is read | 5 / 10 |
+| `month` | the timesheet month to check | newest loaded |
+| `agent_workers`, `agent_timeout` | parallel agents / seconds each | 4 / 600 |
+| `record` | save decisions (duplicate-approval check) | off |
+
+Settings come from, in order: the config file, then `INVOICE_CHECK_*` environment variables
+(`INVOICE_CHECK_DB`, `INVOICE_CHECK_ROOT`, `INVOICE_CHECK_AGENT_CMD`, …), then the command-line flags.
+The config file is JSON; a relative `db` or `root` in it is relative to the config file's own folder.
+The file lives in the OS config dir: `%APPDATA%\invoice-check\config.json` on Windows,
+`~/Library/Application Support/invoice-check/config.json` on macOS,
+`~/.config/invoice-check/config.json` on Linux. Use `--config` to point at another one.
+
+### Running it as a service
+
+The command is the same on every OS; only the path to the Python in your virtual environment differs
+(`python -m invoice_check watch` after activating it). Get the exact path with `python -c "import sys; print(sys.executable)"`.
+
+- **Linux:** a systemd unit with `ExecStart=/path/to/venv/bin/python -m invoice_check watch /path/to/root`
   and `Restart=always`, or `nohup … &`.
-- **Windows:** Task Scheduler, "At startup", running the same command with `.venv\Scripts\python.exe`.
-- **Scheduled instead of always on:** run with `--once` from cron or Task Scheduler every few minutes.
+- **macOS:** a launchd agent (`.plist`) with the same `ProgramArguments`, or `nohup … &`.
+- **Windows:** Task Scheduler, "At startup", running `pythonw.exe -m invoice_check watch <root>`
+  (`pythonw.exe` from the venv's `Scripts` folder, so no console window appears).
+- **Scheduled instead of always on:** run with `--once` from cron, launchd or Task Scheduler every few minutes.
 
 It polls the folders rather than relying on OS file events, so it works the same on Windows, macOS, Linux and
 network shares, and needs no extra package. Timing on the October batch: report 2 seconds after the files
