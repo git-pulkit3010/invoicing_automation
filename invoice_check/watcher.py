@@ -30,10 +30,8 @@ import contextlib
 import io
 import json
 import logging
-import shlex
 import shutil
 import sqlite3
-import subprocess
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -42,13 +40,12 @@ from datetime import datetime
 from pathlib import Path
 from typing import Callable, Optional
 
+from .agent import DEFAULT_AGENT_CMD, run_agent, split_command
+
 PROJECT = Path(__file__).resolve().parent.parent
 EXTRACTION_RULES = PROJECT / "prompts" / "EXTRACTION.md"
 
-# Claude Code, headless, small fast model, may only read and write files
-DEFAULT_AGENT_CMD = "claude -p --model haiku --add-dir {work} --allowedTools Read,Write -- {prompt}"
-
-KINDS = {"timesheets": (".xlsx",), "work_orders": (".pdf",), "invoices": (".pdf",)}
+KINDS = {"timesheets": (".xlsx", ".xlsm", ".xls"), "work_orders": (".pdf",), "invoices": (".pdf",)}
 IGNORE_PREFIX = ("~$", ".", "._")
 IGNORE_SUFFIX = (".tmp", ".part", ".crdownload", ".download", ".partial")
 
@@ -73,6 +70,7 @@ class WatchConfig:
     agent_workers: int = 4
     agent_timeout: float = 600.0
     record: bool = False
+    recheck: bool = True                        # re-check earlier invoices when reference data changes
     _seen: dict = field(default_factory=dict)
     _warned: set = field(default_factory=set)
 
@@ -141,6 +139,66 @@ def _move(files: list[Path], dest: Path, cfg: WatchConfig) -> list[Path]:
     return out
 
 
+# --------------------------------------------------------------------- state --
+#: Remembers what was checked, so an updated timesheet or a new work order can
+#: trigger a re-check of the invoices that were decided with the old data.
+STATE_FILE = "watcher_state.json"
+
+def state_path(root: Path) -> Path:
+    return root / STATE_FILE
+
+def load_state(root: Path) -> dict:
+    p = state_path(root)
+    if not p.exists():
+        return {"version": 1, "batches": [], "fingerprints": {}}
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, OSError):
+        return {"version": 1, "batches": [], "fingerprints": {}}
+    data.setdefault("version", 1)
+    data.setdefault("batches", [])
+    data.setdefault("fingerprints", {})
+    return data
+
+def save_state(root: Path, state: dict) -> None:
+    try:
+        state_path(root).write_text(json.dumps(state, indent=2), encoding="utf-8")
+    except OSError as e:                                   # never lose the watcher over a state file
+        log.warning("could not write %s: %s", state_path(root), e)
+
+def reference_fingerprint(db: Path, month: Optional[str]) -> str:
+    """A hash of the reference data (timesheet + work orders) a check depends on.
+
+    When it changes, the invoices decided with the old data are stale and are
+    checked again. Everything here is a read of the SQLite file.
+    """
+    import hashlib
+    h = hashlib.sha256()
+    if not db.exists():
+        return "no-db"
+    try:
+        con = sqlite3.connect(db)
+    except sqlite3.Error:
+        return "no-db"
+    try:
+        con.row_factory = sqlite3.Row
+        if month:
+            rows = con.execute("SELECT month, source_sha256, loaded_at FROM timesheet_loads WHERE month=?",
+                                (month,)).fetchall()
+        else:
+            rows = con.execute("SELECT month, source_sha256, loaded_at FROM timesheet_loads").fetchall()
+        for r in rows:
+            h.update(f"{r['month']}|{r['source_sha256']}|{r['loaded_at']}".encode())
+        for r in con.execute("SELECT id, attuid, rate, start_date, end_date, status, confirmed, updated_at "
+                             "FROM work_orders ORDER BY id"):
+            h.update(f"{r['id']}|{r['attuid']}|{r['rate']}|{r['start_date']}|{r['end_date']}|"
+                     f"{r['status']}|{r['confirmed']}|{r['updated_at']}".encode())
+    except sqlite3.Error:
+        return "no-db"
+    finally:
+        con.close()
+    return h.hexdigest()
+
 # --------------------------------------------------------------------- steps --
 def _cli(*args) -> tuple[int, str]:
     """Run one invoice_check command in-process; returns (exit code, printed output)."""
@@ -189,31 +247,52 @@ def run_agents(queue: dict, work: Path, cfg: WatchConfig) -> dict[str, str]:
         return {n: "no agent configured" for n in queue}
     logs = work / "agent_logs"
     logs.mkdir(exist_ok=True)
-    template = shlex.split(cfg.agent_cmd)
+    template = split_command(cfg.agent_cmd)
 
     def one(name: str) -> tuple[str, str]:
         entry = queue[name]
         images = [] if entry["has_text"] else render_pages(Path(entry["pdf"]), work / "images")
         prompt = agent_prompt(name, entry, work, images)
-        argv = [a.replace("{prompt}", prompt).replace("{work}", str(work)).replace("{project}", str(PROJECT))
-                for a in template]
         out_json = work / "extracted" / (Path(name).stem + ".json")
         started = time.time()
-        try:
-            proc = subprocess.run(argv, capture_output=True, text=True, timeout=cfg.agent_timeout, cwd=work)
-            (logs / (Path(name).stem + ".log")).write_text(
-                f"$ {' '.join(argv[:-1])} <prompt>\nexit {proc.returncode}\n\n{proc.stdout}\n{proc.stderr}",
-                encoding="utf-8")
-            ok = out_json.exists()
-            return name, (f"extracted in {time.time() - started:.1f}s" if ok
-                          else f"agent wrote no extraction (exit {proc.returncode})")
-        except FileNotFoundError:
-            return name, f"agent command not found: {argv[0]}"
-        except subprocess.TimeoutExpired:
-            return name, f"agent timed out after {cfg.agent_timeout:.0f}s"
+        result = run_agent(template, prompt, work, PROJECT, timeout=cfg.agent_timeout, cwd=work)
+        (logs / (Path(name).stem + ".log")).write_text(
+            f"$ {cfg.agent_cmd}\nexit {result.returncode}\n\n{result.output}", encoding="utf-8")
+        if not result.ok:
+            return name, result.message
+        ok = out_json.exists()
+        return name, (f"extracted in {time.time() - started:.1f}s" if ok
+                      else "agent wrote no extraction")
 
     with ThreadPoolExecutor(max_workers=max(1, cfg.agent_workers)) as pool:
         return dict(pool.map(one, list(queue)))
+
+
+def auto_confirm_work_orders(cfg: WatchConfig) -> int:
+    """Confirm the work orders that linked to exactly one person.
+
+    A record a person hasn't looked at only produces a warning, but the workflow is
+    meant to run hands-off, so a work order that linked unambiguously to one ATT ID
+    is confirmed automatically. Anything ambiguous is left for a person.
+    """
+    code, out = _cli("--db", cfg.db, "wo-list", "--json")
+    if code != 0:
+        return 0
+    try:
+        rows = json.loads(out)
+    except json.JSONDecodeError:
+        return 0
+    count = 0
+    for row in rows:
+        if row.get("confirmed") or not row.get("attuid"):
+            continue
+        if row.get("link_method") not in ("exact", "subset"):
+            continue
+        _cli("--db", cfg.db, "wo-set", row["work_order_id"], "--confirm")
+        count += 1
+    if count:
+        log.info("work orders: %d record(s) confirmed automatically (linked to exactly one ATT ID)", count)
+    return count
 
 
 def process_reference(cfg: WatchConfig, now: float) -> None:
@@ -237,6 +316,40 @@ def process_reference(cfg: WatchConfig, now: float) -> None:
         for line in out.splitlines():
             if line.startswith(("added", "unreadable")):
                 log.info("  %s", line)
+        auto_confirm_work_orders(cfg)
+
+
+def check_batch(cfg: WatchConfig, invoices: list[Path], work: Path, month: str,
+                run_id: str) -> Optional[Path]:
+    """Check one batch of invoice PDFs and write the report.
+
+    rules pass -> the agent for whatever the rules can't settle -> decide -> report.
+    """
+    t0 = time.time()
+    code, out = _cli("--db", cfg.db, "fast", work / "invoices", "--work", work, "--month", month)
+    if code != 0:
+        log.error("batch %s: rules pass failed: %s", run_id, out.strip())
+        return None
+    queue = json.loads((work / "agent_queue.json").read_text(encoding="utf-8"))
+    t1 = time.time()
+    log.info("batch %s: %d invoice(s), %d settled by rules, %d sent to the agent (%.1fs)",
+             run_id, len(invoices), len(invoices) - len(queue), len(queue), t1 - t0)
+    for name, outcome in run_agents(queue, work, cfg).items():
+        log.info("  agent | %s | %s", name, outcome)
+    t2 = time.time()
+
+    args = ["--db", cfg.db, "decide", "--work", work, "--month", month]
+    if cfg.record:
+        args.append("--record")
+    _, out = _cli(*args)
+    report = cfg.root / "reports" / f"{run_id}_{month}.xlsx"
+    if (work / "report.xlsx").exists():
+        shutil.copy2(work / "report.xlsx", report)
+    for line in out.splitlines():
+        if line.split(" ", 1)[0] in ("MATCH", "MISMATCH", "REVIEW_REQUIRED", "ERROR"):
+            log.info("  %s", " ".join(line.split()))
+    log.info("batch %s done in %.1fs (agent %.1fs): report %s", run_id, time.time() - t0, t2 - t1, report)
+    return work
 
 
 def process_invoices(cfg: WatchConfig, now: float) -> Optional[Path]:
@@ -254,42 +367,79 @@ def process_invoices(cfg: WatchConfig, now: float) -> Optional[Path]:
 
     run_id = datetime.now().strftime("%Y%m%d-%H%M%S")
     work = cfg.root / "runs" / run_id
-    t0 = time.time()
     batch = _move(ready, work / "invoices", cfg)
     log.info("batch %s: %d invoice(s), checking against timesheet month %s", run_id, len(batch), month)
 
-    code, out = _cli("--db", cfg.db, "fast", work / "invoices", "--work", work, "--month", month)
-    if code != 0:
-        log.error("batch %s: rules pass failed: %s", run_id, out.strip())
+    result = check_batch(cfg, batch, work, month, run_id)
+    if result is None:
         return work
-    queue = json.loads((work / "agent_queue.json").read_text(encoding="utf-8"))
-    t1 = time.time()
-    log.info("batch %s: %d settled by rules, %d sent to the agent (%.1fs)",
-             run_id, len(batch) - len(queue), len(queue), t1 - t0)
-    for name, outcome in run_agents(queue, work, cfg).items():
-        log.info("  agent | %s | %s", name, outcome)
-    t2 = time.time()
-
-    args = ["--db", cfg.db, "decide", "--work", work, "--month", month]
-    if cfg.record:
-        args.append("--record")
-    _, out = _cli(*args)
-    report = cfg.root / "reports" / f"{run_id}_{month}.xlsx"
-    if (work / "report.xlsx").exists():
-        shutil.copy2(work / "report.xlsx", report)
-    for line in out.splitlines():
-        if line.split(" ", 1)[0] in ("MATCH", "MISMATCH", "REVIEW_REQUIRED", "ERROR"):
-            log.info("  %s", " ".join(line.split()))
-    log.info("batch %s done in %.1fs (agent %.1fs): report %s", run_id, time.time() - t0, t2 - t1, report)
     shutil.copytree(work / "invoices", cfg.root / "processed" / "invoices" / run_id, dirs_exist_ok=True)
+
+    # remember the batch, so an updated timesheet or a new work order can trigger a re-check
+    state = load_state(cfg.root)
+    state["batches"].append({"run_id": run_id, "month": month, "at": datetime.now().isoformat(timespec="seconds"),
+                              "invoices": [p.name for p in batch],
+                              "fingerprint": reference_fingerprint(cfg.db, month)})
+    state["fingerprints"][month] = reference_fingerprint(cfg.db, month)
+    save_state(cfg.root, state)
     return work
+
+
+def recheck_stale(cfg: WatchConfig) -> Optional[Path]:
+    """Re-check earlier invoices when the reference data they were decided with has changed.
+
+    A new or corrected ATT Time Report, or a new work order, changes what an invoice
+    *should* be. The invoices already checked are re-checked against the new data and
+    a fresh report is written. This is what makes "drop in an updated Excel" work.
+    """
+    if not cfg.recheck:
+        return None
+    state = load_state(cfg.root)
+    batches = state.get("batches") or []
+    if not batches:
+        return None
+    months = {b["month"] for b in batches if b.get("month")}
+    stale = []
+    for month in sorted(months):
+        current = reference_fingerprint(cfg.db, month)
+        old = state.get("fingerprints", {}).get(month)
+        if old is not None and old != current:
+            stale.append(month)
+    if not stale:
+        return None
+
+    log.info("reference data changed for %s; re-checking earlier invoices",
+             ", ".join(stale))
+    last = None
+    for month in stale:
+        for batch in [b for b in batches if b.get("month") == month]:
+            run_id = f"{batch['run_id']}-recheck-{datetime.now().strftime('%H%M%S')}"
+            work = cfg.root / "runs" / run_id
+            src = cfg.root / "processed" / "invoices" / batch["run_id"]
+            if not src.exists():
+                continue
+            (work / "invoices").mkdir(parents=True, exist_ok=True)
+            for pdf in sorted(src.glob("*.pdf")):
+                shutil.copy2(pdf, work / "invoices" / pdf.name)
+            invoices = sorted((work / "invoices").glob("*.pdf"))
+            if not invoices:
+                continue
+            result = check_batch(cfg, invoices, work, month, run_id)
+            if result is not None:
+                last = result
+            batch["fingerprint"] = reference_fingerprint(cfg.db, month)
+    for month in stale:
+        state["fingerprints"][month] = reference_fingerprint(cfg.db, month)
+    save_state(cfg.root, state)
+    return last
 
 
 # ---------------------------------------------------------------------- loop --
 def scan_once(cfg: WatchConfig, now: Optional[float] = None) -> Optional[Path]:
     now = time.time() if now is None else now
     process_reference(cfg, now)
-    return process_invoices(cfg, now)
+    result = recheck_stale(cfg)
+    return process_invoices(cfg, now) or result
 
 
 def watch(cfg: WatchConfig, stop: Optional[threading.Event] = None, once: bool = False,

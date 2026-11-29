@@ -21,7 +21,7 @@ def _wo_dict(w: WorkOrder) -> dict:
     return {"work_order_id": w.id, "attuid": w.attuid, "consultant_name": w.consultant_name,
             "aliases": w.aliases, "vendor": w.vendor, "rate": w.rate, "currency": w.currency,
             "rate_basis": w.rate_basis, "start": w.start, "end": w.end, "status": w.status,
-            "confirmed": w.confirmed, "source_file": w.source_file}
+            "confirmed": w.confirmed, "source_file": w.source_file, "link_method": w.link_method}
 
 
 def months(con: sqlite3.Connection) -> list[dict]:

@@ -29,7 +29,10 @@ from decimal import Decimal
 from pathlib import Path
 
 from . import queries, report, timesheet, workorders
+from .agent import DEFAULT_AGENT_CMD
 from .common import fmt_money, fmt_num
+from .config import (Settings, default_config_file, describe_environment, load_settings,
+                     write_config_file)
 from .convert import convert_folder, render_pages
 from .db import connect
 from .timesheet import TimesheetError
@@ -246,7 +249,9 @@ def cmd_decide(a, con) -> int:
 # ------------------------------------------------------------------- parser --
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="invoice_check", description="Check vendor invoices before payment.")
-    p.add_argument("--db", type=Path, help="database file (default data/recon.db; for watch, ROOT/recon.db)")
+    p.add_argument("--config", type=Path, default=None,
+                   help="config file (default: the one in the user config dir, if it exists)")
+    p.add_argument("--db", type=Path, help="database file (default: from the config file or the user data dir)")
     sub = p.add_subparsers(dest="cmd", required=True)
 
     def add(name, fn, needs_db=True):
@@ -273,48 +278,95 @@ def build_parser() -> argparse.ArgumentParser:
     s = add("fast", cmd_fast); s.add_argument("invoices", type=Path)
     s.add_argument("--work", type=Path, required=True); s.add_argument("--month", required=True)
     s.add_argument("--pulkit", type=Path, help="use another copy of Pulkit's extractor (folder containing invoicing/)")
-    s = add("watch", cmd_watch, needs_db=False); s.add_argument("root", type=Path,
-        help="folder to watch; drop files into ROOT/inbox/invoices, timesheets or work_orders")
+    s = add("watch", cmd_watch, needs_db=False); s.add_argument("root", type=Path, nargs="?", default=None,
+        help="folder to watch; drop files into ROOT/inbox/invoices, timesheets or work_orders "
+             "(default: from the config file or the user data dir)")
     s.add_argument("--month", help="timesheet month to check against (default: newest loaded)")
-    s.add_argument("--interval", type=float, default=5.0, help="seconds between folder scans (default 5)")
-    s.add_argument("--settle", type=float, default=10.0,
+    s.add_argument("--interval", type=float, default=None, help="seconds between folder scans (default 5)")
+    s.add_argument("--settle", type=float, default=None,
                    help="seconds a file must stay unchanged before it is read (default 10)")
     s.add_argument("--agent-cmd", default=None,
                    help="command run for each invoice the rules can't settle; {prompt} and {work} are "
                         "filled in (default: Claude Code headless on the Haiku model)")
     s.add_argument("--no-agent", action="store_true", help="don't run an agent; report those invoices unchecked")
-    s.add_argument("--agent-workers", type=int, default=4, help="agents run in parallel (default 4)")
-    s.add_argument("--agent-timeout", type=float, default=600.0, help="seconds per agent (default 600)")
+    s.add_argument("--agent-workers", type=int, default=None, help="agents run in parallel (default 4)")
+    s.add_argument("--agent-timeout", type=float, default=None, help="seconds per agent (default 600)")
     s.add_argument("--record", action="store_true", help="save decisions (duplicate-approval check)")
+    s.add_argument("--no-recheck", action="store_true",
+                   help="don't re-check earlier invoices when the timesheet or a work order changes")
     s.add_argument("--once", action="store_true", help="handle what is waiting, then exit (for scheduled runs)")
     s = add("decide", cmd_decide); s.add_argument("--work", type=Path, required=True)
     s.add_argument("--month", required=True, help="timesheet month to check against, YYYY-MM")
     s.add_argument("--record", action="store_true", help="save decisions (enables the duplicate-approval check)")
     s.add_argument("--xlsx", type=Path, help="where to write the Excel results (default WORK/report.xlsx)")
+    s = add("config", cmd_config, needs_db=False)
+    s.add_argument("--write", action="store_true", help="write a config file with the current settings")
     return p
+
+
+def cmd_config(a, con=None) -> int:
+    """Show where everything lives, and optionally write a config file the user can edit."""
+    print(describe_environment())
+    print()
+    settings = _settings(a)
+    print("resolved settings:")
+    for key, value in settings.to_dict().items():
+        if key == "config_file":
+            continue
+        print(f"  {key:15} : {value}")
+    if a.write:
+        path = write_config_file(settings.config_file or default_config_file(), settings)
+        print(f"\nconfig file written: {path}")
+    else:
+        print("\nno config file is in use; write one with:\n"
+              "  python -m invoice_check config --write")
+    return 0
 
 
 def cmd_watch(a, con=None) -> int:
     import logging
-    from .watcher import DEFAULT_AGENT_CMD, WatchConfig, ensure_layout, watch
-    ensure_layout(a.root)
-    handlers = [logging.StreamHandler(), logging.FileHandler(a.root / "watcher.log", encoding="utf-8")]
+    from .watcher import WatchConfig, ensure_layout, watch
+    settings = _settings(a)
+    root = Path(a.root if a.root is not None else settings.root).expanduser()
+    ensure_layout(root)
+    handlers = [logging.StreamHandler(), logging.FileHandler(root / "watcher.log", encoding="utf-8")]
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s", handlers=handlers,
                         force=True)
-    cfg = WatchConfig(root=a.root, db=a.db, interval=a.interval, settle=a.settle, month=a.month,
-                      agent_cmd=None if a.no_agent else (a.agent_cmd or DEFAULT_AGENT_CMD),
-                      agent_workers=a.agent_workers, agent_timeout=a.agent_timeout, record=a.record)
+    agent_cmd = None if a.no_agent else (a.agent_cmd or settings.agent_cmd or DEFAULT_AGENT_CMD)
+    cfg = WatchConfig(root=root, db=settings.db,
+                      interval=a.interval if a.interval is not None else settings.interval,
+                      settle=a.settle if a.settle is not None else settings.settle,
+                      month=a.month or settings.month, agent_cmd=agent_cmd,
+                      agent_workers=a.agent_workers if a.agent_workers is not None else settings.agent_workers,
+                      agent_timeout=a.agent_timeout if a.agent_timeout is not None else settings.agent_timeout,
+                      record=a.record or settings.record, recheck=not a.no_recheck)
     try:
-        watch(cfg, once=a.once)
+        watch(cfg, once=a.once or settings.once)
     except KeyboardInterrupt:
         logging.getLogger("invoice_check.watch").info("stopped")
     return 0
 
 
+def _settings(a) -> Settings:
+    """The settings for this run: config file + environment + command-line flags."""
+    overrides = {"db": a.db}
+    for name in ("root", "month", "agent_cmd", "interval", "settle", "agent_workers", "agent_timeout"):
+        value = getattr(a, name, None)
+        if value is not None:
+            overrides[name] = value
+    for name in ("record", "no_agent", "once"):
+        if getattr(a, name, False):
+            overrides[name] = True
+    return load_settings(getattr(a, "config", None), overrides)
+
+
 def main(argv=None) -> int:
     a = build_parser().parse_args(argv)
+    settings = _settings(a)
     if a.db is None:
-        a.db = (a.root / "recon.db") if a.cmd == "watch" else Path("data/recon.db")
+        a.db = settings.db
+    if getattr(a, "cmd", None) == "watch" and a.root is None:
+        a.root = settings.root
     con = None
     try:
         if a.needs_db:
@@ -322,6 +374,9 @@ def main(argv=None) -> int:
             con = connect(a.db)
         return a.fn(a, con)
     except TimesheetError as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 2
+    except ValueError as e:                        # e.g. a broken config file
         print(f"error: {e}", file=sys.stderr)
         return 2
     finally:
