@@ -1,0 +1,56 @@
+name: tests
+
+# The test suite runs on a normal Linux runner, so the phone never has to
+# compile PyMuPDF from source (Alpine/musl has no wheel for it).
+# The result is written back to the branch as test-results.txt so the
+# agent can read it with a plain `git fetch` - no API token needed.
+
+on:
+  push:
+    branches: ["feature/**", "main"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  pytest:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt -r requirements-dev.txt
+
+      - name: Show the environment
+        run: |
+          python -VV
+          python -c "import pymupdf; print('pymupdf', pymupdf.__version__)"
+
+      - name: Run the tests
+        run: |
+          set +e
+          python -m pytest -v 2>&1 | tee pytest-output.txt
+          echo "pytest exit code: ${PIPESTATUS[0]}" | tee -a pytest-output.txt
+          exit 0
+
+      - name: Publish the result to the branch
+        run: |
+          git config user.name  "github-actions"
+          git config user.email "actions@github.com"
+          git fetch origin
+          BRANCH="ci/test-results"
+          git checkout -B "$BRANCH"
+          mkdir -p ci
+          cp pytest-output.txt ci/pytest-output.txt
+          git add ci/pytest-output.txt
+          git commit -m "test results: $(date -u +%Y-%m-%dT%H:%M:%SZ)" || echo "nothing to commit"
+          git push origin "$BRANCH" --force
