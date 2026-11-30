@@ -1,5 +1,8 @@
 # invoice-check
 
+> **Not a developer?** Read [USER_GUIDE.md](USER_GUIDE.md) — a plain-English manual for setting
+> this up and for the daily routine of dropping invoices in a folder.
+
 Checks vendor invoices before payment against the ATT Time Report and the work orders, and gives
 each invoice one of three verdicts (the same verdicts and rules as Pulkit's invoice-reconciliation skill):
 
@@ -129,6 +132,40 @@ approved invoice can't be approved again.
 ```bash
 python -m invoice_check watch shared/invoice-check            # keeps running; Ctrl+C to stop
 ```
+
+### How the automatic triggers actually work
+
+There is no magic and no event system: **a long-running process (the watcher) looks at the inbox
+folders every few seconds.** Start it once (or install it as a service, see below) and from then on
+the only thing a person does is copy files into the inbox.
+
+Three rules turn that into "drop a file and it just happens":
+
+1. **Nothing is read while it is still being written.** A file counts as arrived once its size and
+   time stamp have not changed for `--settle` seconds (default 10). A half-copied PDF or a download
+   in progress (`~$…`, `.crdownload`, `.part`) is never read.
+2. **Reference data is loaded before invoices.** On every scan the watcher loads any new timesheet,
+   then any new work order, and only then checks invoices — so a batch is always checked against
+   the newest data.
+3. **Files dropped together are one batch.** The batch starts only when *no* invoice has arrived for
+   `--settle` seconds, so ten invoices copied in together give one report, not ten.
+
+The timeline with the defaults (scan every 5 s, settle 10 s):
+
+```
+  00:00  you copy 3 invoices into inbox/invoices/
+  00:05  scan - files still changing, wait
+  00:10  scan - files still changing, wait
+  00:15  scan - nothing has changed for 10 s -> the batch starts
+  00:15    the rules read every invoice (no AI)
+  00:16    the agent reads only the invoices the rules could not settle
+  00:20    decide -> reports/<run>_<month>.xlsx
+```
+
+If the watcher is not running, files simply wait in the inbox and are picked up when it starts
+again — nothing is lost, but no report appears until then.
+
+### The layout
 
 It creates this layout and checks it every 5 seconds:
 
