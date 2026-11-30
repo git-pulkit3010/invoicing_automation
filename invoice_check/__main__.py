@@ -16,7 +16,14 @@ Monthly run
   render   PDF --out DIR              page images for a scanned invoice
   decide   --work W --month YYYY-MM [--record]   verify extractions, GO / NO / REVIEW (step 3)
 
+Leave it running
+  install  [--root DIR] [--at-startup] [--print]   register the watcher with systemd / launchd /
+                                                   Task Scheduler, for this OS and this interpreter
+  uninstall [--print]                              stop it and delete what install wrote
+  status                                           is it registered, and is it running?
+
 Exit codes: decide returns 0 only if every invoice is GO; 1 otherwise; 2 = usage or data error.
+install / uninstall / status return 0 when the service ended up as asked, 1 when it did not.
 """
 
 from __future__ import annotations
@@ -319,6 +326,18 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--xlsx", type=Path, help="where to write the Excel results (default WORK/report.xlsx)")
     s = add("config", cmd_config, needs_db=False)
     s.add_argument("--write", action="store_true", help="write a config file with the current settings")
+
+    s = add("install", cmd_install, needs_db=False)
+    s.add_argument("--root", type=Path, default=None,
+                   help="folder to watch (default: the one in your settings)")
+    s.add_argument("--at-startup", action="store_true",
+                   help="windows only: start at boot instead of at logon, which needs a command "
+                        "prompt run as administrator")
+    s.add_argument("--print", action="store_true", dest="show",
+                   help="print the service definition and the commands, without writing or "
+                        "running anything")
+    s = add("uninstall", cmd_uninstall, needs_db=False)
+    s = add("status", cmd_status, needs_db=False)
     return p
 
 
@@ -363,6 +382,41 @@ def cmd_watch(a, con=None) -> int:
     except KeyboardInterrupt:
         logging.getLogger("invoice_check.watch").info("stopped")
     return 0
+
+
+def _service(a):
+    """The service definition for this machine, watching the folder these settings point at.
+
+    The root comes from the settings, so `--root` and INVOICE_CHECK_ROOT and the config file all
+    decide it the same way `watch` decides it - one answer for "which folder am I watching".
+    """
+    from .service import build_service
+    return build_service(_settings(a).root, at_startup=getattr(a, "at_startup", False))
+
+
+def cmd_install(a, con=None) -> int:
+    from .service import describe, install
+    service = _service(a)
+    if a.show:
+        print(describe(service))
+        return 0
+    outcome = install(service)
+    print(outcome.text())
+    return 0 if outcome.ok else 1
+
+
+def cmd_uninstall(a, con=None) -> int:
+    from .service import uninstall
+    outcome = uninstall(_service(a))
+    print(outcome.text())
+    return 0 if outcome.ok else 1
+
+
+def cmd_status(a, con=None) -> int:
+    from .service import status
+    outcome = status(_service(a))
+    print(outcome.text())
+    return 0 if outcome.ok else 1
 
 
 def _settings(a) -> Settings:

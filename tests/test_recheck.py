@@ -19,6 +19,7 @@ from invoice_check.watcher import (WatchConfig, ensure_layout, load_state, refer
 
 OCT = weekdays(2026, 10)
 PEOPLE = [{"attuid": "jl001", "first": "JORDAN", "last": "LEE", "days": OCT[:19]}]   # 152 h
+CORRECTED = [{"attuid": "jl001", "first": "JORDAN", "last": "LEE", "days": OCT[:18]}]   # 144 h
 
 
 @pytest.fixture
@@ -36,9 +37,10 @@ def cfg_for(root: Path, **kw) -> WatchConfig:
     return WatchConfig(**defaults)
 
 
-def drop_timesheet(root: Path, staging: Path, name: str = "ATT Time Report Oct.xlsx"):
+def drop_timesheet(root: Path, staging: Path, name: str = "ATT Time Report Oct.xlsx",
+                   people: list[dict] = PEOPLE):
     staging.mkdir(exist_ok=True, parents=True)
-    make_timesheet(staging / name, 2026, 10, PEOPLE)
+    make_timesheet(staging / name, 2026, 10, people)
     shutil.move(str(staging / name), root / "inbox" / "timesheets")
 
 
@@ -104,9 +106,17 @@ def test_a_new_work_order_rechecks_the_earlier_invoice(root, tmp_path):
 
 
 def test_fingerprint_changes_when_the_timesheet_is_replaced(root, tmp_path):
+    """The month loaded again with different hours is a different reference.
+
+    Both sides are measured against a loaded database: comparing a loaded month with one that has
+    not been loaded yet only ever proves that "no-db" differs from a hash.
+    """
     drop_timesheet(root, tmp_path / "s1")
+    scan_once(cfg_for(root))
     before = reference_fingerprint(root / "recon.db", "2026-10")
-    drop_timesheet(root, tmp_path / "s2", "ATT Time Report Oct v2.xlsx")   # the same month, loaded again
+
+    drop_timesheet(root, tmp_path / "s2", "ATT Time Report Oct v2.xlsx", CORRECTED)
+    time.sleep(1.1)
     scan_once(cfg_for(root))
     after = reference_fingerprint(root / "recon.db", "2026-10")
     assert before != after

@@ -121,6 +121,11 @@ python -m invoice_check $DB decide --work work/2026-10 --month 2026-10 [--record
 python -m invoice_check $DB who "Name On Invoice" --vendor "Vendor"
 python -m invoice_check $DB hours ab1234 --month 2026-10
 python -m invoice_check $DB expected ab1234 --month 2026-10
+
+# leave it running: registers the watcher with this OS's own scheduler (see "Running it as a service")
+python -m invoice_check install                      # --root DIR picks the folder, --print only shows
+python -m invoice_check status                       # registered? running? one line
+python -m invoice_check uninstall                    # removes the service, keeps the data
 ```
 
 `decide` exits 0 only when every invoice is MATCH, 1 when any is MISMATCH or REVIEW_REQUIRED, and 2 on a data
@@ -149,6 +154,11 @@ Three rules turn that into "drop a file and it just happens":
    the newest data.
 3. **Files dropped together are one batch.** The batch starts only when *no* invoice has arrived for
    `--settle` seconds, so ten invoices copied in together give one report, not ten.
+4. **Changed reference data re-checks the month.** The watcher keeps a fingerprint of the data each
+   batch was decided against, and re-checks those invoices when it moves. The fingerprint is built
+   from the parsed daily rows and the work-order fields - not from the file's bytes or its time
+   stamps - so re-saving the Excel from Excel without editing a number re-loads the month and
+   changes nothing. `--no-recheck` switches the trigger off.
 
 The timeline with the defaults (scan every 5 s, settle 10 s):
 
@@ -247,8 +257,29 @@ The file lives in the OS config dir: `%APPDATA%\invoice-check\config.json` on Wi
 
 ### Running it as a service
 
-The command is the same on every OS; only the path to the Python in your virtual environment differs
-(`python -m invoice_check watch` after activating it). Get the exact path with `python -c "import sys; print(sys.executable)"`.
+```bash
+python -m invoice_check install      # then: status, uninstall, and install --print to review first
+```
+
+`install` registers the watcher with whatever scheduler this OS already has, so it starts by itself
+and is restarted if it stops. `invoice_check/service.py` is the only module that knows which OS it
+is on; it writes the definition, runs the OS's own commands, and reports what each one said. Nothing
+needs administrator rights, and no dependency is added.
+
+| OS | Registered as | Definition | Starts |
+| --- | --- | --- | --- |
+| Linux | a **user** systemd service | `~/.config/systemd/user/invoice-check.service` (`Restart=always`, `RestartSec=10`) | at login; add `loginctl enable-linger` for boot |
+| macOS | a launchd agent | `~/Library/LaunchAgents/com.invoice-check.watcher.plist` (`RunAtLoad`, `KeepAlive`) | at login |
+| Windows | a scheduled task | *Invoice Check*, held by Task Scheduler | at logon (`--at-startup` → at boot, needs admin) |
+
+Every definition runs `sys.executable -m invoice_check watch <root>` with the project folder as the
+working directory: the interpreter running the installer is the virtualenv one that has the
+dependencies, and `-m invoice_check` only finds the package from the project folder. Windows uses
+`pythonw.exe` when it is there, so no console window is left open. `install --root DIR` overrides the
+watched folder; `--print` shows the definition and commands without touching anything, which is also
+the fallback when a machine has no scheduler the installer can reach.
+
+Or by hand, which is what `--print` shows you:
 
 - **Linux:** a systemd unit with `ExecStart=/path/to/venv/bin/python -m invoice_check watch /path/to/root`
   and `Restart=always`, or `nohup … &`.
@@ -256,6 +287,10 @@ The command is the same on every OS; only the path to the Python in your virtual
 - **Windows:** Task Scheduler, "At startup", running `pythonw.exe -m invoice_check watch <root>`
   (`pythonw.exe` from the venv's `Scripts` folder, so no console window appears).
 - **Scheduled instead of always on:** run with `--once` from cron, launchd or Task Scheduler every few minutes.
+
+The command itself is the same on every OS; only the path to the Python in your virtual environment
+differs (`python -m invoice_check watch` after activating it). Get the exact path with
+`python -c "import sys; print(sys.executable)"`.
 
 It polls the folders rather than relying on OS file events, so it works the same on Windows, macOS, Linux and
 network shares, and needs no extra package. Timing on the October batch: report 2 seconds after the files
@@ -278,7 +313,7 @@ git-ignored. Tests use invented data only:
 
 ```bash
 pip install -r requirements-dev.txt
-python -m pytest            # 76 tests, about 6 s
+python -m pytest            # 178 tests, about 55 s
 ```
 
 `vendor/pulkit/` is the extractor from Pulkit's invoice-reconciliation skill, copied unchanged

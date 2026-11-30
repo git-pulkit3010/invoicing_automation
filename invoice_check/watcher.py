@@ -21,8 +21,10 @@ What happens when files arrive:
      Nothing is ever guessed.
   5. A batch that was taken out of the inbox always leaves a report in ROOT/reports/, even when
      the run broke before decide could write one.
-  6. When a new or updated timesheet, or a new work order, changes the reference data, the
-     invoices that were decided with the old data are checked again (see watcher_state.json).
+  6. When a timesheet or a work order changes the numbers a check used, the invoices decided with
+     the old data are checked again (see watcher_state.json). Re-dropping a file whose hours are
+     already loaded is not a change - not even a re-saved one, since an .xlsx's bytes depend on
+     when it was saved - so nothing is re-checked and the log says so.
 
 The watcher polls the folders (default every 5 s) instead of using OS file events, so it behaves
 the same on Windows, macOS, Linux and network drives, and needs no extra package.
@@ -175,6 +177,23 @@ def reference_fingerprint(db: Path, month: Optional[str]) -> str:
 
     When it changes, the invoices decided with the old data are stale and are
     checked again. Everything here is a read of the SQLite file.
+
+    It hashes the *numbers the checks read*, which for a timesheet means the daily rows that were
+    parsed out of it plus the period they cover - not the file they came from. The three fields
+    that look like shortcuts but are not, and are deliberately left out:
+
+      `source_sha256`  the hash of the .xlsx bytes. An .xlsx is a zip whose entries carry save
+                       timestamps, so opening the report in Excel and saving it again without
+                       changing a single hour produces a different hash every time. Hashing it
+                       would re-check - and re-pay for - a whole month over a no-op save.
+      `loaded_at`      when the file was loaded, which says nothing about its contents.
+      `source_file`    the file's name, likewise; `source_row` only orders the rows, because a
+                       row can move down the sheet without its numbers changing.
+
+    The work-order side leaves out `updated_at` for the same reason as `loaded_at`: `wo-set`
+    stamps it on every write, so touching a record would otherwise re-check the month.
+
+    Rows are sorted before hashing so the same data always gives the same fingerprint.
     """
     import hashlib
     h = hashlib.sha256()
@@ -186,17 +205,19 @@ def reference_fingerprint(db: Path, month: Optional[str]) -> str:
         return "no-db"
     try:
         con.row_factory = sqlite3.Row
-        if month:
-            rows = con.execute("SELECT month, source_sha256, loaded_at FROM timesheet_loads WHERE month=?",
-                                (month,)).fetchall()
-        else:
-            rows = con.execute("SELECT month, source_sha256, loaded_at FROM timesheet_loads").fetchall()
-        for r in rows:
-            h.update(f"{r['month']}|{r['source_sha256']}|{r['loaded_at']}".encode())
-        for r in con.execute("SELECT id, attuid, rate, start_date, end_date, status, confirmed, updated_at "
+        where, args = (" WHERE month=?", (month,)) if month else ("", ())
+        for r in con.execute("SELECT month, period_start, period_end FROM timesheet_loads"
+                             + where + " ORDER BY month", args):
+            h.update(f"ts|{r['month']}|{r['period_start']}|{r['period_end']}".encode())
+        for r in con.execute("SELECT month, attuid, day, in_period, regular_hours, ot_hours, "
+                             "correcting FROM timesheet_days" + where +
+                             " ORDER BY month, attuid, day, source_row", args):
+            h.update(f"day|{r['month']}|{r['attuid']}|{r['day']}|{r['in_period']}|{r['regular_hours']}"
+                     f"|{r['ot_hours']}|{r['correcting']}".encode())
+        for r in con.execute("SELECT id, attuid, rate, start_date, end_date, status, confirmed "
                              "FROM work_orders ORDER BY id"):
-            h.update(f"{r['id']}|{r['attuid']}|{r['rate']}|{r['start_date']}|{r['end_date']}|"
-                     f"{r['status']}|{r['confirmed']}|{r['updated_at']}".encode())
+            h.update(f"wo|{r['id']}|{r['attuid']}|{r['rate']}|{r['start_date']}|{r['end_date']}|"
+                     f"{r['status']}|{r['confirmed']}".encode())
     except sqlite3.Error:
         return "no-db"
     finally:
@@ -303,9 +324,17 @@ def process_reference(cfg: WatchConfig, now: float) -> None:
     run_id = datetime.now().strftime("%Y%m%d-%H%M%S")
     ts, _ = ready_files(cfg, "timesheets", now)
     for f in ts:
+        # compared across the whole database because which month this file is is only known
+        # once it has been loaded, and ts-load touches one month and nothing else
+        before = reference_fingerprint(cfg.db, None)
         code, out = _cli("--db", cfg.db, "ts-load", f)
         if code == 0:
-            log.info("timesheet loaded: %s | %s", f.name, out.strip().splitlines()[-1] if out.strip() else "")
+            summary = out.strip().splitlines()[-1] if out.strip() else ""
+            if reference_fingerprint(cfg.db, None) == before:
+                log.info("timesheet reloaded, data unchanged: %s | %s | nothing was re-checked",
+                         f.name, summary)
+            else:
+                log.info("timesheet loaded: %s | %s", f.name, summary)
             _move([f], cfg.root / "processed" / "timesheets" / run_id, cfg)
         elif f not in cfg._warned:
             cfg._warned.add(f)

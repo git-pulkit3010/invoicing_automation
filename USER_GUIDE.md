@@ -227,23 +227,164 @@ The old report stays where it is, so you still have the original decision. The n
 > corrected timesheet can change what an invoice *should* say. If you correct a timesheet often,
 > this adds up. Re-checking can be switched off — see section 10.
 
+**Re-saving is not correcting.** Dropping the same file in again, or opening it in Excel and saving
+it without changing an hour, is *not* a correction and does not re-check anything: the tool compares
+the hours themselves, not the file they travelled in or the moment you copied it across. Nothing new
+appears in `reports/`, and `watcher.log` says `timesheet reloaded, data unchanged ... nothing was
+re-checked` so you can see that it looked and found nothing to do.
+
 ---
 
 ## 8. Making it run automatically every day (set up once)
 
-Right now the watcher stops when you close the terminal or reboot. To have it start by itself:
-
-| Computer | What to do |
-| --- | --- |
-| **Windows** | Open **Task Scheduler** → *Create Task* → **Triggers** tab → *At startup* → **Actions** tab → *Start a program* → Program: `C:\Users\you\path\to\project\.venv\Scripts\pythonw.exe` (use `pythonw.exe` so no black window appears), Arguments: `-m invoice_check watch`, *Start in*: your project folder. Then **General** tab → tick *Run whether user is logged on or not*. |
-| **macOS** | Ask IT, or use a `launchd` agent. |
-| **Linux** | A `systemd` service: `ExecStart=/full/path/to/project/.venv/bin/python -m invoice_check watch`, with `Restart=always`. |
-
-To find the exact path to your Python, run:
+Right now the watcher stops when you close the terminal or reboot. One command sets it up so it
+starts by itself and keeps running:
 
 ```bash
-python -c "import sys; print(sys.executable)"
+python -m invoice_check install
 ```
+
+Run it **with your environment active** (the same way you ran `watch` in section 4), from the
+project folder. It works out which kind of computer you are on and uses that computer's own
+built-in scheduler — it does not install any extra program, and it does **not** ask for
+administrator rights.
+
+It prints exactly what it did and which file it wrote, so you can always see what changed:
+
+| Computer | What it sets up | Where it writes |
+| --- | --- | --- |
+| **Windows** | A scheduled task named *Invoice Check*, started when you sign in | inside Task Scheduler (no file) |
+| **macOS** | A launchd agent, started when you log in | `~/Library/LaunchAgents/com.invoice-check.watcher.plist` |
+| **Linux** | A *user* systemd service, started when you log in | `~/.config/systemd/user/invoice-check.service` |
+
+Whichever it is, the watcher is started with the Python from **your** environment (the one that has
+the programs it needs), pointed at **your** folders, and it restarts itself if it ever stops.
+
+Two more commands:
+
+```bash
+python -m invoice_check status      # is it set up, and is it running?
+python -m invoice_check uninstall   # take it back out; your files and reports stay put
+```
+
+`uninstall` only removes the "start automatically" part. The invoices you dropped in, the reports
+and the records are never touched.
+
+### Two things worth knowing
+
+**On Linux**, the service starts when you *log in*. If this is a server that nobody logs in to, tell
+it to run your services all the time:
+
+```bash
+loginctl enable-linger your-username
+```
+
+**On Windows**, if you want it running from the moment the machine boots — before anyone signs in —
+use `python -m invoice_check install --at-startup`. That one *does* need administrator rights, so
+open the terminal with "Run as administrator" first. The normal way (at sign-in) does not.
+
+### Checking first, or doing it by hand
+
+To see exactly what would happen, without the tool touching anything:
+
+```bash
+python -m invoice_check install --print
+```
+
+That prints the service file and the commands, which you can copy and do yourself. Use it if the
+installer reports that your computer has no scheduler it can talk to (some older or locked-down
+machines, or a company laptop where IT has switched it off) — it prints what failed and what to run
+instead of stopping with an error.
+
+If the installer cannot run at all, here are the manual instructions.
+
+<details>
+<summary><b>Windows — Task Scheduler, by hand</b></summary>
+
+1. Find your Python:
+
+   ```bash
+   python -c "import sys; print(sys.executable)"
+   ```
+
+2. Open **Task Scheduler** → *Create Task*.
+3. **General** tab: give it a name, and tick *Run whether user is logged on or not* if you want it
+   to work before you sign in.
+4. **Triggers** tab → *New* → *At startup* (or *At log on*).
+5. **Actions** tab → *New* → *Start a program*:
+   - Program: the path from step 1, but ending in `pythonw.exe` instead of `python.exe`
+     (`pythonw` opens no black window). For example
+     `C:\Users\you\path\to\project\.venv\Scripts\pythonw.exe`.
+   - Arguments: `-m invoice_check watch`
+   - **Start in**: your project folder — this one matters, the tool is found from there.
+6. OK, then *Run* it once to test it.
+
+</details>
+
+<details>
+<summary><b>macOS — launchd, by hand</b></summary>
+
+Save this as `~/Library/LaunchAgents/com.invoice-check.watcher.plist`, with your own paths:
+
+```xml
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>com.invoice-check.watcher</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/path/to/project/.venv/bin/python</string>
+    <string>-m</string><string>invoice_check</string><string>watch</string>
+    <string>/path/to/watched/folder</string>
+  </array>
+  <key>WorkingDirectory</key><string>/path/to/project</string>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>StandardOutPath</key><string>/path/to/watched/folder/watcher.log</string>
+  <key>StandardErrorPath</key><string>/path/to/watched/folder/watcher.log</string>
+</dict>
+</plist>
+```
+
+Then `launchctl load -w ~/Library/LaunchAgents/com.invoice-check.watcher.plist`.
+`KeepAlive` must be written as `<true/>` — if you put `true` in quotes it is read as a name, not as
+"keep it running". To undo: `launchctl bootout gui/$(id -u)/com.invoice-check.watcher`.
+
+</details>
+
+<details>
+<summary><b>Linux — systemd, by hand</b></summary>
+
+Save this as `~/.config/systemd/user/invoice-check.service`, with your own paths:
+
+```ini
+[Unit]
+Description=Invoice payment check watcher
+After=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory="/path/to/project"
+ExecStart="/path/to/project/.venv/bin/python" -m invoice_check watch "/path/to/watched/folder"
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=default.target
+```
+
+Then:
+
+```bash
+systemctl --user daemon-reload
+systemctl --user enable --now invoice-check
+```
+
+</details>
+
+**On any computer**, if you would rather it run every few minutes than all the time, schedule
+`python -m invoice_check watch --once` instead — cron on Linux/macOS, Task Scheduler on Windows.
 
 ---
 

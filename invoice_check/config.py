@@ -62,6 +62,16 @@ def default_db_path() -> Path:
 def default_root() -> Path:
     return user_data_dir() / "watch"
 
+#: Where a *user* systemd unit belongs, so the watcher needs no administrator rights.
+#: Derived from the same config directory rule as above: XDG's config dir, plus systemd/user.
+def systemd_user_unit_dir() -> Path:
+    return user_config_dir().parent / "systemd" / "user"
+
+#: Where a per-login launchd agent belongs on macOS (as opposed to /Library/LaunchDaemons,
+#: which runs at boot and does need administrator rights).
+def launch_agents_dir() -> Path:
+    return Path.home() / "Library" / "LaunchAgents"
+
 def expand_path(value: Any) -> Optional[Path]:
     """Turn a config value into an absolute, expanded Path. None stays None."""
     if value is None:
