@@ -3,7 +3,8 @@
 Layout under the watched ROOT (created on start):
 
     ROOT/inbox/invoices/      drop invoice PDFs here
-    ROOT/inbox/timesheets/    drop the monthly ATT Time Report (.xlsx) here
+    ROOT/inbox/timesheets/    drop the monthly ATT Time Report(s) (.xlsx) here - one file for a
+                              month or several, in any order; each replaces only its own rows
     ROOT/inbox/work_orders/   drop new or renewed work order PDFs here
     ROOT/runs/<run id>/       one folder per invoice batch (Markdown, extractions, report.*)
     ROOT/reports/             a copy of every batch's Excel report: <run id>_<month>.xlsx
@@ -188,7 +189,10 @@ def reference_fingerprint(db: Path, month: Optional[str]) -> str:
                        would re-check - and re-pay for - a whole month over a no-op save.
       `loaded_at`      when the file was loaded, which says nothing about its contents.
       `source_file`    the file's name, likewise; `source_row` only orders the rows, because a
-                       row can move down the sheet without its numbers changing.
+                       row can move down the sheet without its numbers changing. The same goes for
+                       `timesheet_days.source_sha256`, which records which file a row came from -
+                       that says where the number arrived from, not what it is, so it is not hashed
+                       either. Which files a month came from is not reference data; the rows are.
 
     The work-order side leaves out `updated_at` for the same reason as `loaded_at`: `wo-set`
     stamps it on every write, so touching a record would otherwise re-check the month.
@@ -206,8 +210,11 @@ def reference_fingerprint(db: Path, month: Optional[str]) -> str:
     try:
         con.row_factory = sqlite3.Row
         where, args = (" WHERE month=?", (month,)) if month else ("", ())
-        for r in con.execute("SELECT month, period_start, period_end FROM timesheet_loads"
-                             + where + " ORDER BY month", args):
+        # one line per month, not per file: which files a month arrived as is the audit trail, and
+        # a month loaded from three files has the same numbers as the same three files loaded again
+        for r in con.execute("SELECT month, MIN(period_start) AS period_start, "
+                             "MAX(period_end) AS period_end FROM timesheet_loads"
+                             + where + " GROUP BY month ORDER BY month", args):
             h.update(f"ts|{r['month']}|{r['period_start']}|{r['period_end']}".encode())
         for r in con.execute("SELECT month, attuid, day, in_period, regular_hours, ot_hours, "
                              "correcting FROM timesheet_days" + where +
@@ -329,12 +336,14 @@ def process_reference(cfg: WatchConfig, now: float) -> None:
         before = reference_fingerprint(cfg.db, None)
         code, out = _cli("--db", cfg.db, "ts-load", f)
         if code == 0:
-            summary = out.strip().splitlines()[-1] if out.strip() else ""
+            # the whole two-line message, collapsed: how many rows this file brought, and how many
+            # rows of the month it left to the other files that loaded them
+            detail = " ".join(out.split())
             if reference_fingerprint(cfg.db, None) == before:
                 log.info("timesheet reloaded, data unchanged: %s | %s | nothing was re-checked",
-                         f.name, summary)
+                         f.name, detail)
             else:
-                log.info("timesheet loaded: %s | %s", f.name, summary)
+                log.info("timesheet loaded: %s | %s", f.name, detail)
             _move([f], cfg.root / "processed" / "timesheets" / run_id, cfg)
         elif f not in cfg._warned:
             cfg._warned.add(f)

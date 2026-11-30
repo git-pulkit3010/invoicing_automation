@@ -53,11 +53,26 @@ def test_monthly_hours_view(con, tmp_path):
     assert (row["total_hours"], row["days_recorded"]) == (136.0, 17)
 
 
-def test_reloading_a_month_replaces_it(con, tmp_path):
-    load(con, tmp_path)
-    load(con, tmp_path, ppl=[{"attuid": "jl001", "first": "JORDAN", "last": "LEE", "days": OCT[:5]}])
-    assert con.execute("SELECT COUNT(*) FROM timesheet_days").fetchone()[0] == 5
-    assert con.execute("SELECT COUNT(*) FROM timesheet_loads").fetchone()[0] == 1
+def test_a_second_file_replaces_only_its_own_rows(con, tmp_path):
+    """The month is the union of the files that loaded it, not whichever arrived last.
+
+    A file speaks for the (attuid, day) pairs it contains and for nothing else, so a one-person
+    file cannot erase the other contractors, and cannot even erase the days of its own person that
+    it does not mention.
+    """
+    first = load(con, tmp_path)
+    second = load(con, tmp_path,
+                  ppl=[{"attuid": "jl001", "first": "JORDAN", "last": "LEE", "days": OCT[:5]}])
+
+    rows = {r["day"]: r["source_sha256"] for r in con.execute(
+        "SELECT day, source_sha256 FROM timesheet_days WHERE attuid='jl001'")}
+    assert len(rows) == 19, "a file covering the first week wiped Jordan Lee's rest of the month"
+    assert [rows[d.isoformat()] for d in OCT[:5]] == [second["source_sha256"]] * 5
+    assert all(rows[d.isoformat()] == first["source_sha256"] for d in OCT[5:19])
+    for attuid in ("mr002", "ak003", "ak999"):
+        kept = con.execute("SELECT COUNT(*) FROM timesheet_days WHERE attuid=?", (attuid,)).fetchone()[0]
+        assert kept, f"{attuid} was wiped by another file's load"
+    assert con.execute("SELECT COUNT(*) FROM timesheet_loads").fetchone()[0] == 2
 
 
 def test_rows_outside_the_month_are_kept_but_not_counted(con, tmp_path):

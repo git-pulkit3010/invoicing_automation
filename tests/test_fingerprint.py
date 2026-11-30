@@ -27,7 +27,7 @@ from invoice_check.watcher import (WatchConfig, ensure_layout, load_state, refer
 
 OCT = weekdays(2026, 10)
 PEOPLE = [{"attuid": "jl001", "first": "JORDAN", "last": "LEE", "days": OCT[:19]}]      # 152 h
-CORRECTED = [{"attuid": "jl001", "first": "JORDAN", "last": "LEE", "days": OCT[:18]}]   # 144 h
+CORRECTED = [{"attuid": "jl001", "first": "JORDAN", "last": "LEE", "days": OCT[:19], "hours": 7}]  # 133 h
 
 #: A month with two people in it, used by the unit-level tests below.
 ROWS = [{"attuid": "jl001", "day": "2026-10-01", "regular": "8"},
@@ -331,7 +331,7 @@ def test_case_3_a_corrected_timesheet_still_rechecks(root, tmp_path):
     current = reference_fingerprint(root / "recon.db", "2026-10")
     assert current != fingerprint, "the corrected hours did not change the fingerprint"
     assert load_state(root)["fingerprints"]["2026-10"] == current, "the new fingerprint was not stored"
-    # 144 h against an invoice claiming 152 h is not something the rules can settle, and this test
+    # 133 h against an invoice claiming 152 h is not something the rules can settle, and this test
     # runs with no agent, so the invoice comes back needing review - but not as the old MATCH
     assert "MATCH" not in newest_verdicts(root).values(), "the old verdict was carried over untouched"
 

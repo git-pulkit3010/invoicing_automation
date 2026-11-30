@@ -106,6 +106,8 @@ yours to choose: nothing is hardcoded, see "Where things live (every OS)" below.
 DB="--db data/recon.db"
 
 # reference data: when a new month's timesheet or a new / renewed work order arrives
+#   a month may be one file or several (per consultant, per vendor, per week) in any order:
+#   each load replaces only the (attuid, day) rows that file contains, never the rest of the month
 python -m invoice_check $DB ts-load "data/CMPM Report_1001-103126_Final.xlsx"
 python -m invoice_check $DB wo-ingest data/work_orders
 python -m invoice_check $DB wo-list
@@ -181,7 +183,8 @@ It creates this layout and checks it every 5 seconds:
 
 ```
 shared/invoice-check/
-  inbox/timesheets/     drop the month's ATT Time Report (.xlsx/.xlsm/.xls) -> loaded into the database
+  inbox/timesheets/     drop the month's ATT Time Report (.xlsx/.xlsm/.xls), one file or several
+                        -> loaded into the database; each file replaces only its own rows
   inbox/work_orders/    drop new or renewed work orders (.pdf)    -> added to the database
   inbox/invoices/       drop invoices (.pdf)                      -> checked as one batch
   reports/              <run>_<month>.xlsx for every batch        <- open this
@@ -301,10 +304,19 @@ settled (plus the agent time for scanned invoices).
 | Table / view | Holds |
 | --- | --- |
 | `work_orders` | consultant, other names, vendor, rate, start / end date, status, source file, ATT ID link, confirmed flag |
-| `timesheet_loads` | one row per loaded month: file, period, row counts |
-| `timesheet_days` | every daily row of each month's report (rows dated outside the month kept, flagged, not counted) |
+| `timesheet_loads` | one row per loaded **file**: file, period, row counts, when. Keyed `(month, source_sha256)`, so a month can be recorded as several files |
+| `timesheet_days` | every daily row, identified by `(month, attuid, day)`, tagged with the file it came from (rows dated outside the month kept, flagged, not counted) |
 | `monthly_hours` (view) | regular, overtime and total hours and days recorded per ATT ID per month |
 | `processed_invoices` | decisions saved with `--record` (the duplicate check) |
+
+`db.migrate()` runs on every `connect()` and inspects the schema that is actually on disk rather
+than trusting a stored version number, because a database written before any version existed has no
+version to read. A database from the previous version is upgraded in place, in one transaction:
+`timesheet_loads` is rebuilt with the new key, `timesheet_days` is rebuilt without its now-invalid
+external key and gains `source_sha256`, and its existing rows get `''` - which file they came from
+is no longer known, and an empty value can never match a real file's hash, so those rows are only
+replaced by a load that names their exact `(month, attuid, day)`. Nothing is removed and no data is
+rewritten.
 
 ## Data
 
@@ -313,7 +325,7 @@ git-ignored. Tests use invented data only:
 
 ```bash
 pip install -r requirements-dev.txt
-python -m pytest            # 178 tests, about 55 s
+python -m pytest            # 197 tests, about 70 s
 ```
 
 `vendor/pulkit/` is the extractor from Pulkit's invoice-reconciliation skill, copied unchanged

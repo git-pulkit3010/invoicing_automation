@@ -163,34 +163,73 @@ def load_timesheet(path: Path) -> Timesheet:
 
 # ------------------------------------------------------------------ database --
 def store(con: sqlite3.Connection, path: Path) -> dict:
-    """Load one month's report into the database, replacing that month if it was loaded before."""
+    """Load one report file, replacing only the rows that file speaks for.
+
+    A month may arrive as several files - one per consultant, one per vendor, one per week, or one
+    for the whole month - in any order, and the order must not matter. A daily row means "this
+    person, on this date", so that is what identifies it, not the file it arrived in. Loading a file
+    therefore deletes the month's rows for the (attuid, day) pairs it contains - plus rows for those
+    same people whose date could not be read, which no pair can name - and inserts its own. Every
+    other row of that month, from any other file, is left exactly as it was.
+
+    Consequences worth stating: loading the same file twice changes no data at all, and a corrected
+    file for one person leaves the other people's hours alone.
+    """
     start, end, rows = read_report(path)
     month = f"{start.year:04d}-{start.month:02d}"
-    kept = [r for r in rows if r.day is not None and start <= r.day <= end]   # counted rows
+    source = sha256(path)
+    kept = [r for r in rows if r.day is not None and start <= r.day <= end]      # counted rows
     with con:                                          # one transaction: all or nothing
-        con.execute("DELETE FROM timesheet_days WHERE month=?", (month,))
-        con.execute("DELETE FROM timesheet_loads WHERE month=?", (month,))
-        con.execute("INSERT INTO timesheet_loads VALUES (?,?,?,?,?,?,?,?)",
-                    (month, start.isoformat(), end.isoformat(), path.name, sha256(path), len(kept),
+        con.execute("DROP TABLE IF EXISTS temp._incoming")
+        con.execute("CREATE TEMP TABLE _incoming (attuid TEXT NOT NULL, day TEXT)")
+        con.executemany("INSERT INTO _incoming VALUES (?, ?)",
+                        [(r.attuid, r.day.isoformat() if r.day else None) for r in rows])
+        replaced = con.execute("""
+            DELETE FROM timesheet_days WHERE month = ? AND (
+                (day IS NOT NULL AND EXISTS (SELECT 1 FROM _incoming i
+                                             WHERE i.attuid = timesheet_days.attuid
+                                               AND i.day = timesheet_days.day))
+                OR (day IS NULL AND EXISTS (SELECT 1 FROM _incoming i
+                                            WHERE i.attuid = timesheet_days.attuid)))""", (month,))
+        con.execute("INSERT OR REPLACE INTO timesheet_loads VALUES (?,?,?,?,?,?,?,?)",
+                    (month, start.isoformat(), end.isoformat(), path.name, source, len(kept),
                      len(rows) - len(kept), datetime.now().isoformat(timespec="seconds")))
-        con.executemany("INSERT INTO timesheet_days VALUES (?,?,?,?,?,?,?,?,?)",
+        con.executemany("INSERT INTO timesheet_days VALUES (?,?,?,?,?,?,?,?,?,?)",
                         [(month, r.attuid, r.name, r.day.isoformat() if r.day else None,
                           int(r.day is not None and start <= r.day <= end), str(r.regular), str(r.ot),
-                          int(r.correcting), r.source_row) for r in rows])
+                          int(r.correcting), r.source_row, source) for r in rows])
+        con.execute("DROP TABLE temp._incoming")
+        files = con.execute("SELECT COUNT(*) FROM timesheet_loads WHERE month=?", (month,)).fetchone()[0]
+        rows_in_month = con.execute("SELECT COUNT(*) FROM timesheet_days WHERE month=?", (month,)).fetchone()[0]
+        others = con.execute("SELECT COUNT(*) FROM timesheet_days WHERE month=? AND source_sha256<>?",
+                             (month, source)).fetchone()[0]
     return {"month": month, "period_start": start, "period_end": end, "rows_loaded": len(kept),
-            "rows_excluded": len(rows) - len(kept), "contractors": len({r.attuid for r in rows})}
+            "rows_excluded": len(rows) - len(kept), "contractors": len({r.attuid for r in rows}),
+            "source_file": path.name, "source_sha256": source, "rows_replaced": replaced.rowcount,
+            "rows_kept_from_other_files": others, "files": files, "rows_in_month": rows_in_month}
 
 
 def from_db(con: sqlite3.Connection, month: str) -> Timesheet:
-    load = con.execute("SELECT * FROM timesheet_loads WHERE month=?", (month,)).fetchone()
-    if load is None:
-        loaded = [r["month"] for r in con.execute("SELECT month FROM timesheet_loads ORDER BY month")]
+    """The month as the database holds it now, put together from every file that contributed.
+
+    Several files can make up one month and each carries its own report banner, so the period is the
+    span they cover between them (earliest start, latest end) rather than whichever file was loaded
+    last - otherwise a month arrived at as four weekly files would be measured as one week, and
+    every invoice would look wrong. The file named on the result is the most recently loaded one.
+    """
+    span = con.execute("SELECT COUNT(*) AS files, MIN(period_start) AS period_start, "
+                       "MAX(period_end) AS period_end FROM timesheet_loads WHERE month=?",
+                       (month,)).fetchone()
+    if not span["files"]:
+        loaded = [r["month"] for r in con.execute("SELECT DISTINCT month FROM timesheet_loads ORDER BY month")]
         raise TimesheetError(f"no timesheet loaded for {month} (loaded: {', '.join(loaded) or 'none'}); run ts-load")
+    newest = con.execute("SELECT source_file FROM timesheet_loads WHERE month=? "
+                         "ORDER BY loaded_at DESC, source_file LIMIT 1", (month,)).fetchone()
     rows = [DayRow(r["attuid"], r["name"], parse_date(r["day"]) if r["in_period"] else None,
                    Decimal(r["regular_hours"]), Decimal(r["ot_hours"]), bool(r["correcting"]), r["source_row"])
             for r in con.execute("SELECT * FROM timesheet_days WHERE month=? ORDER BY attuid, day", (month,))]
-    ts = _build(Path(load["source_file"]), parse_date(load["period_start"]), parse_date(load["period_end"]), rows)
-    return ts
+    return _build(Path(newest["source_file"]), parse_date(span["period_start"]),
+                  parse_date(span["period_end"]), rows)
 
 
 def all_contractors(con: sqlite3.Connection) -> list[ContractorTime]:

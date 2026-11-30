@@ -25,9 +25,21 @@ def _wo_dict(w: WorkOrder) -> dict:
 
 
 def months(con: sqlite3.Connection) -> list[dict]:
+    """One line per loaded month, however many files it arrived as.
+
+    `files` and `source_files` say what produced the month; `rows` is what is actually in the
+    database for it now, which is the number that matters once several files each own part of it.
+    """
     return [dict(r) for r in con.execute(
-        "SELECT month, period_start, period_end, source_file, rows_loaded, rows_excluded, loaded_at "
-        "FROM timesheet_loads ORDER BY month")]
+        """SELECT m.month, m.period_start, m.period_end, m.rows_loaded, m.rows_excluded,
+                  m.loaded_at, m.files, m.source_files,
+                  (SELECT COUNT(*) FROM timesheet_days d WHERE d.month = m.month) AS rows
+           FROM (SELECT month, MIN(period_start) AS period_start, MAX(period_end) AS period_end,
+                        SUM(rows_loaded) AS rows_loaded, SUM(rows_excluded) AS rows_excluded,
+                        MAX(loaded_at) AS loaded_at, COUNT(*) AS files,
+                        GROUP_CONCAT(DISTINCT source_file) AS source_files
+                 FROM timesheet_loads GROUP BY month) m
+           ORDER BY m.month""")]
 
 
 def who(con: sqlite3.Connection, name: str, vendor: Optional[str] = None) -> dict:

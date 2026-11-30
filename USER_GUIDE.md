@@ -233,6 +233,31 @@ the hours themselves, not the file they travelled in or the moment you copied it
 appears in `reports/`, and `watcher.log` says `timesheet reloaded, data unchanged ... nothing was
 re-checked` so you can see that it looked and found nothing to do.
 
+### One month can arrive as several files
+
+You do not have to put a month into a single Excel. Drop in one file per person, one per vendor, one
+per week, or one for the whole month — and in any order. Each file replaces **only the rows it
+contains**, and every other row for that month is left alone. Two people's files add up; the second
+one does not delete the first.
+
+That works because a row is identified by *who* and *which day*, not by which file it came in. So:
+
+| You drop in | What happens |
+| --- | --- |
+| a whole month, then a corrected whole month | the correction wins — every day it mentions is replaced |
+| a whole month, then a corrected file for **one person** | that person's days come from the correction, everyone else keeps the month-wide file |
+| one file per person | everyone is there together |
+| the same file again | nothing changes at all |
+
+`ts-months` shows how many files a month came from, and `watcher.log` says it for each file, e.g.
+`tomas.xlsx: wrote 20 row(s) of its own, replacing 0 already stored; left 19 row(s) from 1 other
+file(s) of 2026-10 alone`.
+
+**The one thing to know:** because a file only replaces the rows it mentions, a correction that
+*removes* a day someone worked cannot delete that day on its own — a file cannot speak for a row it
+does not contain. If the hours were wrong because a day should not be there at all, correct it in
+the month-wide file and drop that one in.
+
 ---
 
 ## 8. Making it run automatically every day (set up once)

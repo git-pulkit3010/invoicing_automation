@@ -62,6 +62,11 @@ def cmd_ts_load(a, con) -> int:
     print(f"loaded {r['month']}: {r['rows_loaded']} daily rows for {r['contractors']} contractors "
           f"({r['period_start']} to {r['period_end']}); {r['rows_excluded']} row(s) dated outside the month "
           f"kept but not counted")
+    others = r["files"] - 1
+    print(f"  {r['source_file']}: wrote {r['rows_loaded']} row(s) of its own, replacing "
+          f"{r['rows_replaced']} already stored; "
+          + (f"left {r['rows_kept_from_other_files']} row(s) from {others} other file(s) of "
+             f"{r['month']} alone" if others else f"the only file loaded for {r['month']} so far"))
     return 0
 
 
@@ -70,8 +75,8 @@ def cmd_ts_months(a, con) -> int:
     if a.json:
         print(_json(rows)); return 0
     for r in rows:
-        print(f"{r['month']}  {r['period_start']} to {r['period_end']}  {r['rows_loaded']:>5} rows  "
-              f"{r['source_file']}  (loaded {r['loaded_at']})")
+        print(f"{r['month']}  {r['period_start']} to {r['period_end']}  {r['rows']:>5} rows  "
+              f"{r['files']} file(s): {r['source_files']}  (loaded {r['loaded_at']})")
     return 0
 
 

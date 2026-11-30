@@ -19,7 +19,7 @@ from invoice_check.watcher import (WatchConfig, ensure_layout, load_state, refer
 
 OCT = weekdays(2026, 10)
 PEOPLE = [{"attuid": "jl001", "first": "JORDAN", "last": "LEE", "days": OCT[:19]}]   # 152 h
-CORRECTED = [{"attuid": "jl001", "first": "JORDAN", "last": "LEE", "days": OCT[:18]}]   # 144 h
+CORRECTED = [{"attuid": "jl001", "first": "JORDAN", "last": "LEE", "days": OCT[:19], "hours": 7}]  # 133 h
 
 
 @pytest.fixture
