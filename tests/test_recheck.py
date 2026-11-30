@@ -21,6 +21,14 @@ OCT = weekdays(2026, 10)
 PEOPLE = [{"attuid": "jl001", "first": "JORDAN", "last": "LEE", "days": OCT[:19]}]   # 152 h
 
 
+@pytest.fixture
+def root(tmp_path):
+    """A watched folder, with the layout the watcher expects."""
+    r = tmp_path / "watched"
+    ensure_layout(r)
+    return r
+
+
 def cfg_for(root: Path, **kw) -> WatchConfig:
     defaults = dict(root=root, db=root / "recon.db", interval=0.2, settle=0,
                     agent_cmd=None, agent_workers=4, agent_timeout=60)
@@ -28,23 +36,23 @@ def cfg_for(root: Path, **kw) -> WatchConfig:
     return WatchConfig(**defaults)
 
 
-def drop_timesheet(root: Path, staging: Path, hours: int = 19):
+def drop_timesheet(root: Path, staging: Path, name: str = "ATT Time Report Oct.xlsx"):
     staging.mkdir(exist_ok=True, parents=True)
-    make_timesheet(staging / "ATT Time Report Oct.xlsx", 2026, 10, PEOPLE)
-    shutil.move(str(staging / "ATT Time Report Oct.xlsx"), root / "inbox" / "timesheets")
+    make_timesheet(staging / name, 2026, 10, PEOPLE)
+    shutil.move(str(staging / name), root / "inbox" / "timesheets")
 
 
-def drop_work_order(root: Path, staging: Path, end: str = "12/31/26"):
+def drop_work_order(root: Path, staging: Path, end: str = "12/31/26", name: str = "wo_jl.pdf"):
     staging.mkdir(exist_ok=True, parents=True)
-    make_work_order(staging / "wo_jl.pdf", "Northwind Systems LLC", "Jordan Lee", "90", "01/01/26", end)
-    shutil.move(str(staging / "wo_jl.pdf"), root / "inbox" / "work_orders")
+    make_work_order(staging / name, "Northwind Systems LLC", "Jordan Lee", "90", "01/01/26", end)
+    shutil.move(str(staging / name), root / "inbox" / "work_orders")
 
 
-def drop_invoice(root: Path, staging: Path):
+def drop_invoice(root: Path, staging: Path, name: str = "Northwind Systems_Jordan Lee_1001-103126.pdf"):
     staging.mkdir(exist_ok=True, parents=True)
-    make_invoice(staging / "Northwind Systems_Jordan Lee_1001-103126.pdf", "Northwind Systems LLC",
-                 "NW-4417", [("Jordan Lee", "152", "90.00", "$13,680.00")], "$13,680.00")
-    shutil.move(str(next(staging.glob("*.pdf"))), root / "inbox" / "invoices")
+    make_invoice(staging / name, "Northwind Systems LLC", "NW-4417",
+                 [("Jordan Lee", "152", "90.00", "$13,680.00")], "$13,680.00")
+    shutil.move(str(staging / name), root / "inbox" / "invoices")
 
 
 def verdicts(root: Path) -> dict:
@@ -98,7 +106,7 @@ def test_a_new_work_order_rechecks_the_earlier_invoice(root, tmp_path):
 def test_fingerprint_changes_when_the_timesheet_is_replaced(root, tmp_path):
     drop_timesheet(root, tmp_path / "s1")
     before = reference_fingerprint(root / "recon.db", "2026-10")
-    drop_timesheet(root, tmp_path / "s2")            # the same month, loaded again
+    drop_timesheet(root, tmp_path / "s2", "ATT Time Report Oct v2.xlsx")   # the same month, loaded again
     scan_once(cfg_for(root))
     after = reference_fingerprint(root / "recon.db", "2026-10")
     assert before != after

@@ -14,7 +14,7 @@ import pytest
 from openpyxl import load_workbook
 
 from fixtures import make_invoice, make_scan, make_timesheet, make_work_order, weekdays
-from invoice_check.watcher import WatchConfig, ensure_layout, scan_once, watch
+from invoice_check.watcher import WatchConfig, ensure_layout, load_state, scan_once, watch
 
 OCT = weekdays(2026, 10)
 PEOPLE = [{"attuid": "jl001", "first": "JORDAN", "last": "LEE", "days": OCT[:19]},      # 152 h
@@ -180,6 +180,21 @@ def test_no_agent_mode(root, tmp_path):
     run = scan_once(cfg_for(root, agent_cmd=None))
     assert set(results(run / "report.xlsx")) == {"NW-4417", None}
     assert calls(root) == []
+
+
+def test_a_batch_that_breaks_still_leaves_a_report(root, tmp_path):
+    """A batch taken out of the inbox always leaves a report; it may never vanish silently."""
+    drop_reference(root, tmp_path / "staging")
+    drop_invoices(root, tmp_path / "staging")
+    run = scan_once(cfg_for(root, month="2026-11"))            # a month that was never loaded
+    assert run is not None
+    reports = list((root / "reports").glob("*.xlsx"))
+    assert len(reports) == 1, "the batch left no report behind"
+    unread = results(reports[0])[None]                         # the invoice number was never read
+    assert (unread["Verdict"], unread["Pay?"]) == ("REVIEW_REQUIRED", "No")
+    assert "rules pass failed" in unread["Message"]
+    assert list((root / "processed" / "invoices").rglob("*.pdf")), "the originals must be kept"
+    assert load_state(root)["batches"], "a broken batch must still be remembered for a re-check"
 
 
 def test_watch_loop_picks_up_files_as_they_arrive(root, tmp_path):

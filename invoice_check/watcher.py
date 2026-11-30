@@ -19,6 +19,10 @@ What happens when files arrive:
      rules pass -> the agent command for each queued invoice (in parallel) -> decide -> report.
   4. If the agent command fails or isn't set up, that invoice is reported as not checked.
      Nothing is ever guessed.
+  5. A batch that was taken out of the inbox always leaves a report in ROOT/reports/, even when
+     the run broke before decide could write one.
+  6. When a new or updated timesheet, or a new work order, changes the reference data, the
+     invoices that were decided with the old data are checked again (see watcher_state.json).
 
 The watcher polls the folders (default every 5 s) instead of using OS file events, so it behaves
 the same on Windows, macOS, Linux and network drives, and needs no extra package.
@@ -311,6 +315,9 @@ def process_reference(cfg: WatchConfig, now: float) -> None:
         staging = cfg.root / "processed" / "work_orders" / run_id
         moved = _move(wos, staging, cfg)
         code, out = _cli("--db", cfg.db, "wo-ingest", *moved)
+        if code != 0:                                 # already out of the inbox: say so loudly
+            log.error("work orders NOT ingested, originals kept in %s: %s", staging, _tail(out))
+            return
         added = sum(1 for line in out.splitlines() if line.startswith("added"))
         log.info("work orders: %d received, %d new | details in %s", len(moved), added, staging)
         for line in out.splitlines():
@@ -319,17 +326,49 @@ def process_reference(cfg: WatchConfig, now: float) -> None:
         auto_confirm_work_orders(cfg)
 
 
+def _fallback_report(invoices: list[Path], work: Path, reason: str) -> None:
+    """A report for a batch that never got checked.
+
+    Taking invoices out of the inbox and producing nothing looks exactly like there having
+    been nothing to do, so a batch that broke part way through is reported instead: every
+    invoice in it is REVIEW_REQUIRED with the reason this run stopped.
+    """
+    from .report import to_xlsx
+    from .verify import Decision, REVIEW
+    to_xlsx([Decision(file=p.name, decision=REVIEW, untrusted=[reason]) for p in invoices],
+            None, [], work / "report.xlsx")
+
+
 def check_batch(cfg: WatchConfig, invoices: list[Path], work: Path, month: str,
-                run_id: str) -> Optional[Path]:
-    """Check one batch of invoice PDFs and write the report.
+                run_id: str) -> Path:
+    """Check one batch of invoice PDFs and write its report into ROOT/reports/.
 
     rules pass -> the agent for whatever the rules can't settle -> decide -> report.
+    Whatever happens in between, ROOT/reports/ gets a file for this batch: an invoice that
+    left the inbox without a report is indistinguishable from one that was never dropped.
     """
     t0 = time.time()
-    code, out = _cli("--db", cfg.db, "fast", work / "invoices", "--work", work, "--month", month)
-    if code != 0:
-        log.error("batch %s: rules pass failed: %s", run_id, out.strip())
-        return None
+    try:
+        code, out = _cli("--db", cfg.db, "fast", work / "invoices", "--work", work, "--month", month)
+        if code != 0:
+            log.error("batch %s: rules pass failed: %s", run_id, out.strip())
+            reason = f"the rules pass failed: {_tail(out)}"
+        else:
+            reason = _agents_and_decide(cfg, invoices, work, month, run_id, t0)
+    except Exception as e:                            # a half-checked batch is reported, not lost
+        log.exception("batch %s: stopped part way through", run_id)
+        reason = f"checking stopped with an error: {e}"
+    report = cfg.root / "reports" / f"{run_id}_{month}.xlsx"
+    if not (work / "report.xlsx").exists():
+        _fallback_report(invoices, work, reason or "the batch produced no report")
+    shutil.copy2(work / "report.xlsx", report)
+    log.info("batch %s done in %.1fs: report %s", run_id, time.time() - t0, report)
+    return work
+
+
+def _agents_and_decide(cfg: WatchConfig, invoices: list[Path], work: Path, month: str,
+                       run_id: str, t0: float) -> str:
+    """Run the agent over whatever the rules left, then decide. '' when a report was written."""
     queue = json.loads((work / "agent_queue.json").read_text(encoding="utf-8"))
     t1 = time.time()
     log.info("batch %s: %d invoice(s), %d settled by rules, %d sent to the agent (%.1fs)",
@@ -341,15 +380,20 @@ def check_batch(cfg: WatchConfig, invoices: list[Path], work: Path, month: str,
     args = ["--db", cfg.db, "decide", "--work", work, "--month", month]
     if cfg.record:
         args.append("--record")
-    _, out = _cli(*args)
-    report = cfg.root / "reports" / f"{run_id}_{month}.xlsx"
-    if (work / "report.xlsx").exists():
-        shutil.copy2(work / "report.xlsx", report)
+    code, out = _cli(*args)
     for line in out.splitlines():
         if line.split(" ", 1)[0] in ("MATCH", "MISMATCH", "REVIEW_REQUIRED", "ERROR"):
             log.info("  %s", " ".join(line.split()))
-    log.info("batch %s done in %.1fs (agent %.1fs): report %s", run_id, time.time() - t0, t2 - t1, report)
-    return work
+    log.info("batch %s: checked in %.1fs (agent %.1fs)", run_id, t2 - t0, t2 - t1)
+    if code == 2:                                   # 1 is the ordinary "nothing to pay" outcome
+        log.error("batch %s: decide failed: %s", run_id, out.strip())
+        return f"deciding the batch failed: {_tail(out)}"
+    return ""
+
+
+def _tail(out: str, limit: int = 300) -> str:
+    """The end of a command's output, which is where its error line is."""
+    return " ".join(out.split())[-limit:] if out.strip() else "no output"
 
 
 def process_invoices(cfg: WatchConfig, now: float) -> Optional[Path]:
@@ -370,9 +414,7 @@ def process_invoices(cfg: WatchConfig, now: float) -> Optional[Path]:
     batch = _move(ready, work / "invoices", cfg)
     log.info("batch %s: %d invoice(s), checking against timesheet month %s", run_id, len(batch), month)
 
-    result = check_batch(cfg, batch, work, month, run_id)
-    if result is None:
-        return work
+    check_batch(cfg, batch, work, month, run_id)
     shutil.copytree(work / "invoices", cfg.root / "processed" / "invoices" / run_id, dirs_exist_ok=True)
 
     # remember the batch, so an updated timesheet or a new work order can trigger a re-check
@@ -424,9 +466,8 @@ def recheck_stale(cfg: WatchConfig) -> Optional[Path]:
             invoices = sorted((work / "invoices").glob("*.pdf"))
             if not invoices:
                 continue
-            result = check_batch(cfg, invoices, work, month, run_id)
-            if result is not None:
-                last = result
+            check_batch(cfg, invoices, work, month, run_id)
+            last = work
             batch["fingerprint"] = reference_fingerprint(cfg.db, month)
     for month in stale:
         state["fingerprints"][month] = reference_fingerprint(cfg.db, month)

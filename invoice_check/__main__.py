@@ -36,7 +36,7 @@ from .config import (Settings, default_config_file, describe_environment, load_s
 from .convert import convert_folder, render_pages
 from .db import connect
 from .timesheet import TimesheetError
-from .verify import GO, decide, load_extraction, record
+from .verify import GO, Decision, decide, load_extraction, record
 
 
 def _json(obj) -> str:
@@ -165,6 +165,24 @@ def cmd_render(a, con=None) -> int:
     return 0
 
 
+MISSING_ORDER = "no work order on record for"      # verify.py's reason, word for word
+
+
+def agent_reasons(d: Decision, orders: list[workorders.WorkOrder]) -> list[str]:
+    """What is worth asking an agent about: the reasons a careful re-read of the invoice could clear.
+
+    An agent only reads values off the invoice, so it cannot add a work order to the database.
+    With no work order stored at all, 'no work order on record' follows for every consultant
+    whoever they turn out to be, and queueing the invoice for that reason alone would drop it
+    out of the report whenever no agent runs. Any other reason stays queued: a misread amount
+    or name can still turn a MISMATCH into something else.
+    """
+    reasons = d.untrusted + d.misread_risk
+    if orders:
+        return reasons
+    return [r for r in reasons if not r.startswith(MISSING_ORDER)]
+
+
 def cmd_fast(a, con) -> int:
     """Tier 1: convert + rule-based extraction + gate. Writes extractions that verify and a queue
     of invoices that need the agent (tier 2)."""
@@ -186,7 +204,7 @@ def cmd_fast(a, con) -> int:
             continue
         md_text = Path(m["markdown"]).read_text(encoding="utf-8")
         d = decide(ext, md_text, m["has_text"], m["sha256"], ts, orders, None)
-        reasons = d.untrusted + d.misread_risk
+        reasons = agent_reasons(d, orders)
         if reasons:
             queue[name] = reasons
         else:
@@ -208,9 +226,9 @@ def cmd_decide(a, con) -> int:
     if not manifest_path.exists():
         raise TimesheetError(f"{manifest_path} not found; run 'convert' first")
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    # No work order is a business fact, not a run error: verify.py reports every invoice it
+    # cannot price as REVIEW_REQUIRED, so an empty table still produces a full report.
     orders = workorders.load_all(con)
-    if not orders:
-        raise TimesheetError("the work order table is empty; run 'wo-ingest' first")
 
     decisions, shas, errors = [], [], []
     for name, m in manifest.items():

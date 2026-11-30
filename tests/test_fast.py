@@ -177,6 +177,22 @@ def test_decide_without_the_month_loaded_is_a_clear_error(setup, capsys):
     assert "no timesheet loaded for 2026-11" in capsys.readouterr().err
 
 
+def test_an_invoice_with_no_work_order_at_all_is_still_reported(tmp_path):
+    """An empty work order table is a REVIEW_REQUIRED row, not a run that produces nothing."""
+    db, inv, work = tmp_path / "recon.db", tmp_path / "invoices", tmp_path / "work"
+    inv.mkdir()
+    make_timesheet(tmp_path / "ts.xlsx", 2026, 10, PEOPLE)
+    assert run("--db", db, "ts-load", tmp_path / "ts.xlsx") == 0
+    make_invoice(inv / "Northwind Systems_Jordan Lee_1001-103126.pdf", "Northwind Systems LLC", "NW-4417",
+                 [("Jordan Lee", "152", "90.00", "$13,680.00")], "$13,680.00")
+    assert run("--db", db, "fast", inv, "--work", work, "--month", "2026-10") == 0
+    assert queue_of(work) == {}                       # an agent cannot invent a work order
+    assert run("--db", db, "decide", "--work", work, "--month", "2026-10") == 1
+    d = decisions(work)["Northwind Systems_Jordan Lee_1001-103126.pdf"]
+    assert d["decision"] == "REVIEW_REQUIRED"
+    assert any("no work order on record for Jordan Lee" in r for r in d["reasons"])
+
+
 def test_missing_agent_extraction_is_reported_not_skipped(setup):
     db, inv, work = setup
     make_scan(inv / "Scanned Co_Tomas Berg_1001-103126.pdf")

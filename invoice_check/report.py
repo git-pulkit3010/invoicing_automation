@@ -6,6 +6,7 @@ import csv
 import io
 import json
 from decimal import Decimal
+from typing import Optional
 
 from .common import fmt_money, fmt_num, tidy_name
 from .timesheet import Timesheet
@@ -118,8 +119,12 @@ def _num(v):
     return float(v) if isinstance(v, Decimal) else v
 
 
-def to_xlsx(decisions: list[Decision], ts: Timesheet, errors: list[str], path) -> None:
-    """A fresh workbook: Results (one clean row per invoice), Summary, Details (audit columns)."""
+def to_xlsx(decisions: list[Decision], ts: Optional[Timesheet], errors: list[str], path) -> None:
+    """A fresh workbook: Results (one clean row per invoice), Summary, Details (audit columns).
+
+    ts is None for a batch that never got as far as reading the timesheet: the report still
+    lists every invoice as REVIEW_REQUIRED, so a failed batch is never mistaken for none.
+    """
     from pathlib import Path
 
     from openpyxl import Workbook
@@ -208,7 +213,8 @@ def to_xlsx(decisions: list[Decision], ts: Timesheet, errors: list[str], path) -
         sm.column_dimensions[col_].width = w
     sm["A1"] = "Invoice payment check"
     sm["A1"].font = Font(name="Arial", size=13, bold=True)
-    sm["A2"] = f"Timesheet: {ts.period_start} to {ts.period_end} ({ts.path.name})"
+    sm["A2"] = (f"Timesheet: {ts.period_start} to {ts.period_end} ({ts.path.name})" if ts
+                else "Timesheet: none - this batch was never checked against the timesheet")
     sm["A2"].font = Font(name="Arial", size=10, color="595959")
     for j, h in enumerate(["Verdict", "Meaning", "Invoices", "Amount ($)"], start=1):
         c = sm.cell(row=4, column=j, value=h)
@@ -228,7 +234,8 @@ def to_xlsx(decisions: list[Decision], ts: Timesheet, errors: list[str], path) -
         sm[c_].border = Border(top=Side(style="thin"))
     sm["D8"].number_format = MONEY
     notes = ["Where the numbers come from",
-             f"Timesheet hours: ATT Time Report for {ts.period_start:%B %Y}, regular + overtime, by ATT ID.",
+             (f"Timesheet hours: ATT Time Report for {ts.period_start:%B %Y}, regular + overtime, by ATT ID."
+              if ts else "Timesheet hours: no timesheet was read for this batch."),
              "Rate: the work order in force for the billing period.",
              "Expected = Timesheet hours x Rate (formula). Difference = Invoiced - Expected (formula).",
              "Invoiced: the hours lines on the invoice, verified to appear on it.",
