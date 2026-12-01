@@ -50,6 +50,31 @@ def unit_dir(tmp_path, monkeypatch):
     return target
 
 
+@pytest.fixture(autouse=True)
+def task_xml_file(tmp_path, monkeypatch):
+    """Where a Windows task's XML goes, so no test writes into the real user data folder."""
+    target = tmp_path / "data" / "invoice-check-task.xml"
+    monkeypatch.setattr(sv, "task_xml_path", lambda: target)
+    return target
+
+
+def task(service) -> dict:
+    """The parts of a task's XML a watcher depends on, read with a real XML parser."""
+    import xml.etree.ElementTree as ET
+    ns = {"t": "http://schemas.microsoft.com/windows/2004/02/mit/task"}
+    root = ET.fromstring(service.definition.split("?>", 1)[1])
+    get = lambda path: root.findtext(path, namespaces=ns)
+    return {"command": get("t:Actions/t:Exec/t:Command"), "arguments": get("t:Actions/t:Exec/t:Arguments"),
+            "start_in": get("t:Actions/t:Exec/t:WorkingDirectory"),
+            "time_limit": get("t:Settings/t:ExecutionTimeLimit"),
+            "no_battery_block": get("t:Settings/t:DisallowStartIfOnBatteries"),
+            "no_battery_stop": get("t:Settings/t:StopIfGoingOnBatteries"),
+            "restarts": get("t:Settings/t:RestartOnFailure/t:Count"),
+            "logon": root.find("t:Triggers/t:LogonTrigger", ns) is not None,
+            "boot": root.find("t:Triggers/t:BootTrigger", ns) is not None,
+            "logon_type": get("t:Principals/t:Principal/t:LogonType")}
+
+
 @pytest.fixture
 def agents_dir(tmp_path, monkeypatch):
     target = tmp_path / "LaunchAgents"
@@ -97,12 +122,12 @@ def test_systemd_unit_names_the_interpreter_project_and_root():
     pairs = [l.split("=", 1) for l in unit.splitlines() if "=" in l and not l.startswith("[")]
     lines = dict(pairs)
     assert lines["ExecStart"] == f'"{PY}" -m invoice_check watch "{ROOT}"'
-    assert lines["WorkingDirectory"] == f'"{PROJ}"'
+    # unquoted: systemd reads a quoted WorkingDirectory as a relative path and won't start the unit
+    assert lines["WorkingDirectory"] == str(PROJ)
     assert lines["Restart"] == "always"
     assert lines["RestartSec"] == "10"
     assert lines["Type"] == "simple"
     assert lines["Description"] == "Invoice payment check watcher"
-    assert lines["After"] == "network-online.target"
     assert lines["WantedBy"] == "default.target"
 
 
@@ -192,21 +217,45 @@ def test_schtasks_command_line_quotes_every_path():
     assert sv.task_command_line(PY, ROOT) == f'"{PY}" -m invoice_check watch "{ROOT}"'
 
 
-def test_schtasks_creates_the_task_at_logon_by_default():
+def test_schtasks_creates_the_task_from_xml_at_logon_by_default(task_xml_file):
     service = sv.build_service(ROOT, python=PY, project=PROJ, os_name="windows")
-    argv = service.install_commands()[0]
-    assert argv[:2] == ["schtasks", "/Create"]
-    assert argv[argv.index("/TN") + 1] == "Invoice Check"
-    assert argv[argv.index("/SC") + 1] == "ONLOGON"
-    assert argv[argv.index("/TR") + 1] == f'"{PY}" -m invoice_check watch "{ROOT}"'
-    assert "/F" in argv
-    assert service.path is None, "a scheduled task has no definition file of its own"
+    create, start = service.install_commands()
+    assert create[:2] == ["schtasks", "/Create"]
+    assert create[create.index("/TN") + 1] == "Invoice Check"
+    assert create[create.index("/XML") + 1] == str(task_xml_file)
+    assert "/F" in create
+    assert start == ["schtasks", "/Run", "/TN", "Invoice Check"]      # running now, not at next logon
+    t = task(service)
+    assert t["logon"] and not t["boot"] and t["logon_type"] == "InteractiveToken"
+    assert service.path is None, "a scheduled task has no unit file of its own"
+
+
+def test_schtasks_task_starts_in_the_project_folder_and_never_times_out():
+    """The four Task Scheduler defaults that would break a watcher, each overridden."""
+    t = task(sv.build_service(ROOT, python=PY, project=PROJ, os_name="windows"))
+    assert t["start_in"] == str(PROJ)                 # else: "No module named invoice_check"
+    assert t["time_limit"] == "PT0S"                  # else: stopped after 3 days
+    assert t["no_battery_block"] == "false" and t["no_battery_stop"] == "false"   # laptops
+    assert int(t["restarts"]) > 0                     # restarted if it ever exits
+    assert t["command"] == str(PY)
+    assert t["arguments"] == f'-m invoice_check watch "{ROOT}"'
+
+
+def test_schtasks_install_writes_the_xml_as_utf16(calls, monkeypatch, task_xml_file):
+    monkeypatch.setattr(sv, "missing_tool", lambda service: None)
+    service = sv.build_service(ROOT, python=PY, project=PROJ, os_name="windows")
+    outcome = sv.install(service)
+    assert outcome.ok, outcome.text()
+    assert task_xml_file.read_bytes()[:2] in (b"\xff\xfe", b"\xfe\xff")   # BOM: schtasks reads UTF-16
+    assert "<WorkingDirectory>" in task_xml_file.read_text(encoding="utf-16")
+    assert f"start in    : {PROJ}" in outcome.text()
 
 
 def test_schtasks_at_startup_switches_the_trigger_and_says_it_needs_admin():
     service = sv.build_service(ROOT, python=PY, project=PROJ, os_name="windows", at_startup=True)
-    assert service.install_commands()[0][-3] == "/SC"
-    assert service.install_commands()[0][-2] == "ONSTART"
+    t = task(service)
+    assert t["boot"] and not t["logon"]
+    assert t["logon_type"] == "S4U"                   # runs with nobody signed in, no stored password
     assert "administrator" in " ".join(service.notes)
 
 
@@ -215,7 +264,7 @@ def test_schtasks_uses_pythonw_when_it_is_there(tmp_path):
     python.write_bytes(b"")
     (tmp_path / "pythonw.exe").write_bytes(b"")
     service = sv.build_service(ROOT, python=python, project=PROJ, os_name="windows")
-    assert service.definition.startswith(f'"{tmp_path / "pythonw.exe"}"')
+    assert task(service)["command"] == str(tmp_path / "pythonw.exe")
     assert service.notes == ()
 
 
@@ -223,7 +272,7 @@ def test_schtasks_falls_back_to_python_and_says_why(tmp_path):
     python = tmp_path / "python.exe"
     python.write_bytes(b"")
     service = sv.build_service(ROOT, python=python, project=PROJ, os_name="windows")
-    assert f'"{python}"' in service.definition
+    assert task(service)["command"] == str(python)
     assert "console window" in " ".join(service.notes)
 
 
@@ -233,7 +282,7 @@ def test_schtasks_install_and_uninstall_only_name_schtasks(calls, monkeypatch):
     assert sv.install(service).ok
     assert sv.uninstall(service).ok
     assert {argv[0] for argv in calls} == {"schtasks"}
-    assert [a[1] for a in calls] == ["/Create", "/Query", "/End", "/Delete"]
+    assert [a[1] for a in calls] == ["/Create", "/Run", "/Query", "/End", "/Delete"]
 
 
 def test_uninstalling_twice_is_not_an_error(calls, monkeypatch, tmp_path):
@@ -346,7 +395,7 @@ def test_print_shows_the_definition_and_touches_nothing(unit_dir, calls):
     service = sv.build_service(ROOT, python=PY, project=PROJ, os_name="linux")
     text = sv.describe(service)
     assert f'"{PY}" -m invoice_check watch "{ROOT}"' in text
-    assert f'WorkingDirectory="{PROJ}"' in text
+    assert f'WorkingDirectory={PROJ}\n' in text
     assert "systemctl --user enable --now invoice-check" in text
     assert calls == [] and not unit_dir.exists()
 
@@ -378,7 +427,7 @@ def test_cli_install_root_flag_overrides_the_settings(unit_dir, calls, monkeypat
     monkeypatch.setenv("INVOICE_CHECK_CONFIG", str(tmp_path / "absent.json"))
     assert main(["install", "--print", "--root", str(override)]) == 0
     out = capsys.readouterr().out
-    assert f'watch "{override}"' in out and "from-settings" not in out
+    assert f'watch {override}' in out and "from-settings" not in out
 
 
 def test_cli_status_exits_nonzero_when_absent(unit_dir, calls, monkeypatch, capsys):
@@ -396,3 +445,50 @@ def test_the_service_runs_the_interpreter_that_installed_it(unit_dir):
     resolved = str(running.resolve())
     if resolved != str(running):
         assert resolved not in service.definition, "it followed the virtualenv symlink out of it"
+
+
+# --------------------------------------------- what the service inherits --
+def test_the_service_keeps_the_database_and_config_it_was_installed_with(unit_dir, calls, monkeypatch,
+                                                                          tmp_path, capsys):
+    """A service starts with an empty environment: --db and --config must be in its command line."""
+    monkeypatch.setattr(sv, "current_os", lambda: "linux")
+    monkeypatch.setenv("INVOICE_CHECK_CONFIG", str(tmp_path / "absent.json"))
+    cfg = tmp_path / "team settings.json"
+    cfg.write_text("{}")
+    assert main(["--db", str(tmp_path / "shared" / "recon.db"), "--config", str(cfg),
+                 "install", "--print", "--root", str(tmp_path / "in")]) == 0
+    out = capsys.readouterr().out
+    exec_start = next(l for l in out.splitlines() if l.startswith("ExecStart="))
+    assert f"--db {tmp_path / 'shared' / 'recon.db'}" in exec_start
+    assert f'--config "{cfg}"' in exec_start
+    assert exec_start.index("--db") < exec_start.index(" watch ")      # global options come first
+
+
+def test_linux_and_macos_services_get_the_installers_path(monkeypatch):
+    """So `claude` is found by the service the same way it is found in the person's terminal:
+    systemd and launchd otherwise give a bare PATH without ~/.local/bin or Homebrew."""
+    monkeypatch.setenv("PATH", "/home/me/.local/bin:/opt/homebrew/bin:/usr/bin")
+    unit = sv.build_service(ROOT, python=PY, project=PROJ, os_name="linux").definition
+    assert 'Environment="PATH=/home/me/.local/bin:/opt/homebrew/bin:/usr/bin"' in unit
+    plist = plistlib.loads(sv.build_service(ROOT, python=PY, project=PROJ, os_name="macos").definition.encode())
+    assert plist["EnvironmentVariables"]["PATH"] == "/home/me/.local/bin:/opt/homebrew/bin:/usr/bin"
+
+
+def test_percent_signs_are_escaped_for_systemd():
+    unit = sv.systemd_unit(PY, Path("/srv/100% done"), ROOT, path_env="/a%b")
+    assert "WorkingDirectory=/srv/100%% done" in unit and "PATH=/a%%b" in unit
+
+
+@pytest.mark.skipif(shutil.which("systemd-analyze") is None, reason="systemd-analyze not installed")
+def test_systemd_accepts_the_generated_unit(tmp_path):
+    """The real check: systemd's own parser, on a unit with spaces in every path."""
+    import subprocess
+    project = tmp_path / "invoice check project"
+    project.mkdir()
+    unit = tmp_path / "invoice-check.service"
+    unit.write_text(sv.systemd_unit(Path(sys.executable), project, tmp_path / "My Invoices",
+                                    ("--db", str(tmp_path / "my db" / "recon.db"))))
+    out = subprocess.run(["systemd-analyze", "verify", str(unit)], capture_output=True, text=True)
+    problems = [l for l in (out.stdout + out.stderr).splitlines()
+                if "WorkingDirectory" in l or "fatal" in l.lower() or "bad unit" in l.lower()]
+    assert problems == [], problems

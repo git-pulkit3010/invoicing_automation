@@ -167,12 +167,16 @@ unchanged for 10.0s); database ...\recon.db; agent: claude -p --model haiku ...
    (date and time it ran, then the month it checked).
 4. **Read the verdicts** (see the next section). Pay the "Yes" ones.
 
-**If the month's timesheet has not been dropped in yet**, the invoices wait in the inbox and the log
-says so. Drop the timesheet into `inbox/timesheets/` and the waiting invoices are picked up
-automatically — you do not have to move them.
+**Files can arrive in any order.** Each invoice is checked against the month it bills for, read
+from its file name (`..._1101-113026.pdf` is November 2026) or from the billing period printed on
+it. If that month's timesheet has not been dropped in yet, the invoice waits in the inbox and the
+log says `... waits for the 2026-11 timesheet`. Drop the timesheet into `inbox/timesheets/` and the
+waiting invoices are picked up automatically — you do not have to move them. A November invoice is
+never checked against October's hours.
 
 **If a work order arrives later**, drop it into `inbox/work_orders/`. The invoices that were
-waiting on that work order are checked again automatically, and a new report appears.
+waiting on that work order are checked again automatically, and **their existing report is
+updated** (see section 7).
 
 ---
 
@@ -218,10 +222,15 @@ one either way, here is what I am missing". The most common reasons and what fix
 ## 7. What happens when you drop a corrected Excel
 
 You do not need to do anything else. The tool remembers which data each invoice was decided
-against. When the timesheet changes, it **checks those invoices again** and writes a **new** report.
+against. When the timesheet changes, it **checks those invoices again** and **updates the same
+report** — there is still one report per batch, never a second copy.
 
-The old report stays where it is, so you still have the original decision. The newest report in
-`reports/` is always the current one.
+- Invoices whose verdict changed get `[updated <date time>]` at the start of their message.
+- A **Changes** sheet in the report lists every change: when, why, which invoice, what it was and
+  what it is now. Nothing is lost: the original decision is on that sheet.
+- If the report is **open in Excel** when the update comes, Windows won't let it be replaced, so
+  the update is written beside it as `<name>_updated.xlsx` and the log says so. Close the report;
+  the next update replaces the original and removes the `_updated` copy.
 
 > **One thing to know:** re-checking sends the affected invoices to Claude again, because a
 > corrected timesheet can change what an invoice *should* say. If you correct a timesheet often,
@@ -244,8 +253,9 @@ That works because a row is identified by *who* and *which day*, not by which fi
 
 | You drop in | What happens |
 | --- | --- |
-| a whole month, then a corrected whole month | the correction wins — every day it mentions is replaced |
-| a whole month, then a corrected file for **one person** | that person's days come from the correction, everyone else keeps the month-wide file |
+| a whole month, then a corrected whole month | the correction **is** the month — including days it leaves out, which are removed |
+| a whole month, then a corrected file for **one person** | that person's month comes from the correction (days it leaves out are removed); everyone else keeps the month-wide file |
+| a whole month, then a file for **one week** | that week is replaced; the rest of the month stays |
 | one file per person | everyone is there together |
 | the same file again | nothing changes at all |
 
@@ -253,10 +263,10 @@ That works because a row is identified by *who* and *which day*, not by which fi
 `tomas.xlsx: wrote 20 row(s) of its own, replacing 0 already stored; left 19 row(s) from 1 other
 file(s) of 2026-10 alone`.
 
-**The one thing to know:** because a file only replaces the rows it mentions, a correction that
-*removes* a day someone worked cannot delete that day on its own — a file cannot speak for a row it
-does not contain. If the hours were wrong because a day should not be there at all, correct it in
-the month-wide file and drop that one in.
+**How it decides:** a file speaks for **the people in it, over the dates in its `HOURS:` banner**.
+So a corrected file for October (`HOURS: 10/1/2026 - 10/31/2026`) replaces those people's whole
+October, and a day that shouldn't be there disappears. A weekly file (`HOURS: 10/1/2026 -
+10/7/2026`) only touches that week. A person who isn't in the file at all is left alone.
 
 ---
 
@@ -278,12 +288,15 @@ It prints exactly what it did and which file it wrote, so you can always see wha
 
 | Computer | What it sets up | Where it writes |
 | --- | --- | --- |
-| **Windows** | A scheduled task named *Invoice Check*, started when you sign in | inside Task Scheduler (no file) |
+| **Windows** | A scheduled task named *Invoice Check*, started when you sign in (and right away) | Task Scheduler, from `%LOCALAPPDATA%\invoice-check\invoice-check-task.xml` |
 | **macOS** | A launchd agent, started when you log in | `~/Library/LaunchAgents/com.invoice-check.watcher.plist` |
 | **Linux** | A *user* systemd service, started when you log in | `~/.config/systemd/user/invoice-check.service` |
 
 Whichever it is, the watcher is started with the Python from **your** environment (the one that has
-the programs it needs), pointed at **your** folders, and it restarts itself if it ever stops.
+the programs it needs), from the project folder, pointed at **your** folders and **your** database
+(and config file, if you used `--config`), and it restarts itself if it ever stops. On Windows the
+task has no time limit and keeps running on battery; on macOS and Linux it gets the `PATH` you
+installed from, so it finds `claude` the same way your terminal does.
 
 Two more commands:
 
@@ -306,7 +319,9 @@ loginctl enable-linger your-username
 
 **On Windows**, if you want it running from the moment the machine boots — before anyone signs in —
 use `python -m invoice_check install --at-startup`. That one *does* need administrator rights, so
-open the terminal with "Run as administrator" first. The normal way (at sign-in) does not.
+open the terminal with "Run as administrator" first. The normal way (at sign-in) does not. Running
+before anyone signs in, it can't see mapped drive letters such as `S:\`: point it at a local folder
+or a `\\server\share\...` path instead.
 
 ### Checking first, or doing it by hand
 
@@ -342,7 +357,11 @@ If the installer cannot run at all, here are the manual instructions.
      `C:\Users\you\path\to\project\.venv\Scripts\pythonw.exe`.
    - Arguments: `-m invoice_check watch`
    - **Start in**: your project folder — this one matters, the tool is found from there.
-6. OK, then *Run* it once to test it.
+6. **Conditions** tab: untick *Start the task only if the computer is on AC power* (otherwise a
+   laptop on battery never starts it, or stops it when unplugged).
+7. **Settings** tab: untick *Stop the task if it runs longer than 3 days*, and tick *If the task
+   fails, restart every 1 minute*. The watcher is meant to run for weeks.
+8. OK, then *Run* it once to test it.
 
 </details>
 

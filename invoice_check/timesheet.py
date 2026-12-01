@@ -168,9 +168,11 @@ def store(con: sqlite3.Connection, path: Path) -> dict:
     A month may arrive as several files - one per consultant, one per vendor, one per week, or one
     for the whole month - in any order, and the order must not matter. A daily row means "this
     person, on this date", so that is what identifies it, not the file it arrived in. Loading a file
-    therefore deletes the month's rows for the (attuid, day) pairs it contains - plus rows for those
-    same people whose date could not be read, which no pair can name - and inserts its own. Every
-    other row of that month, from any other file, is left exactly as it was.
+    therefore deletes the month's rows for the people it contains, over the dates its banner covers
+    (plus any row it names directly and those people's rows whose date could not be read), and
+    inserts its own. So a corrected month-wide file is the month for everyone in it, removed days
+    included, while a one-week file only replaces its week. Every other row of that month, from any
+    other file, is left exactly as it was.
 
     Consequences worth stating: loading the same file twice changes no data at all, and a corrected
     file for one person leaves the other people's hours alone.
@@ -184,13 +186,17 @@ def store(con: sqlite3.Connection, path: Path) -> dict:
         con.execute("CREATE TEMP TABLE _incoming (attuid TEXT NOT NULL, day TEXT)")
         con.executemany("INSERT INTO _incoming VALUES (?, ?)",
                         [(r.attuid, r.day.isoformat() if r.day else None) for r in rows])
+        # A file speaks for the people in it over the dates its banner covers: every stored row for
+        # those people in that span is replaced, including days the file no longer lists. Matching
+        # only the (person, day) pairs the file contains meant a correction could never remove a
+        # day, so a day someone didn't work stayed in the month and was paid for.
         replaced = con.execute("""
-            DELETE FROM timesheet_days WHERE month = ? AND (
-                (day IS NOT NULL AND EXISTS (SELECT 1 FROM _incoming i
-                                             WHERE i.attuid = timesheet_days.attuid
-                                               AND i.day = timesheet_days.day))
-                OR (day IS NULL AND EXISTS (SELECT 1 FROM _incoming i
-                                            WHERE i.attuid = timesheet_days.attuid)))""", (month,))
+            DELETE FROM timesheet_days WHERE month = ?
+              AND EXISTS (SELECT 1 FROM _incoming i WHERE i.attuid = timesheet_days.attuid)
+              AND (day IS NULL OR (day >= ? AND day <= ?)
+                   OR EXISTS (SELECT 1 FROM _incoming i WHERE i.attuid = timesheet_days.attuid
+                                                         AND i.day = timesheet_days.day))""",
+                               (month, start.isoformat(), end.isoformat()))
         con.execute("INSERT OR REPLACE INTO timesheet_loads VALUES (?,?,?,?,?,?,?,?)",
                     (month, start.isoformat(), end.isoformat(), path.name, source, len(kept),
                      len(rows) - len(kept), datetime.now().isoformat(timespec="seconds")))

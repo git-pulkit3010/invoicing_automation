@@ -196,14 +196,17 @@ shared/invoice-check/
 
 - A file is only read once it has stopped changing for 10 seconds (`--settle`), so half-copied files and
   temporary files (`~$…`, `.crdownload`, `.part`) are never touched.
-- Timesheets load first, then work orders, then invoices, so a batch is always checked against the newest data.
-  Invoices wait in the inbox (with a note in the log) until a timesheet has been loaded.
+- Timesheets load first, then work orders, then invoices. Each invoice is checked against the month it bills
+  for (from its file name, `_1101-113026`, or its printed billing period); if that month's timesheet isn't
+  loaded yet, it waits in the inbox (with a note in the log) and is checked when it arrives.
 - Invoices dropped together become one batch and one report. Each batch: the rules pass, then the agent
   for the invoices the rules can't settle (in parallel), then the decision and the Excel report.
 - **An updated timesheet or a new work order re-checks the earlier invoices.** The watcher remembers which
   data each invoice was decided with (`watcher_state.json`); when that data changes, those invoices are
-  checked again and a fresh report is written. This is what makes "drop in a corrected Excel" work:
-  the verdict changes instead of staying stale. Turn it off with `--no-recheck`.
+  checked again and **their report is updated in place**, with a Changes sheet saying what moved and why
+  (written beside it as `_updated.xlsx` if the report is open in Excel). Turn it off with `--no-recheck`.
+- A timesheet file replaces the rows of the people in it over the dates of its `HOURS:` banner, so a
+  corrected month removes days it no longer lists, and a weekly file only touches its week.
 - Work orders that link to exactly one ATT ID are confirmed automatically. Anything ambiguous (two people
   with the same name, no match) is left unconfirmed for a person to look at, with a warning in the report.
 - The agent is Claude Code, headless, on the Haiku model, allowed only to read and write files:

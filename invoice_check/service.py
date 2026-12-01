@@ -33,15 +33,17 @@ import shlex
 import shutil
 import subprocess
 import sys
+from xml.sax.saxutils import escape as xml_escape
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
 
-from .config import launch_agents_dir, systemd_user_unit_dir
+from .config import launch_agents_dir, systemd_user_unit_dir, user_data_dir
 from .watcher import PROJECT
 
 #: The watcher is started the same way on every OS: this interpreter, this package, that folder.
 WATCH_ARGS = ["-m", "invoice_check", "watch"]
+MODULE_ARGS = ["-m", "invoice_check"]
 
 SYSTEMD_UNIT = "invoice-check.service"
 #: systemctl names a unit without its .service suffix.
@@ -115,32 +117,51 @@ def quote(path: Path) -> str:
 
 
 # ------------------------------------------------------------ definitions --
-def watch_command(python: Path, root: Path) -> list[str]:
-    """The program and arguments the service runs, as a plain argument list."""
-    return [str(python)] + WATCH_ARGS + [str(root)]
+def watch_command(python: Path, root: Path, options: tuple[str, ...] = ()) -> list[str]:
+    """The program and arguments the service runs, as a plain argument list.
+
+    `options` are the global options (--db, --config) the person installed with: a service starts
+    with an almost empty environment, so anything not written into its command line is lost, and
+    the watcher would quietly use a different database from the one the person loaded data into.
+    """
+    return [str(python)] + MODULE_ARGS + list(options) + ["watch", str(root)]
 
 
-def systemd_unit(python: Path, project: Path, root: Path) -> str:
-    """A systemd *user* unit: starts with the user's session, restarts the watcher if it dies."""
-    return "\n".join([
-        "[Unit]",
-        "Description=Invoice payment check watcher",
-        "After=network-online.target",
-        "",
-        "[Service]",
-        "Type=simple",
-        f"WorkingDirectory={quote(project)}",
-        f"ExecStart={quote(python)} -m invoice_check watch {quote(root)}",
-        "Restart=always",
-        "RestartSec=10",
-        "",
-        "[Install]",
-        "WantedBy=default.target",
-        "",
-    ])
+def _systemd_escape(value: str) -> str:
+    """systemd expands %-specifiers everywhere in a unit, so a literal % must be doubled."""
+    return value.replace("%", "%%")
 
 
-def launchd_plist(python: Path, project: Path, root: Path) -> str:
+def systemd_unit(python: Path, project: Path, root: Path, options: tuple[str, ...] = (),
+                 path_env: str = "") -> str:
+    """A systemd *user* unit: starts with the user's session, restarts the watcher if it dies.
+
+    WorkingDirectory= takes the path as written, spaces included, and must NOT be quoted: systemd
+    reads a quoted value as a relative path and refuses to start the unit. ExecStart= is the
+    opposite: it is split into words, so each word with a space in it is quoted.
+    """
+    exec_start = " ".join(quote(Path(w)) if any(c in w for c in ' \t"\'\\') else w
+                          for w in watch_command(python, root, options))
+    lines = ["[Unit]",
+             "Description=Invoice payment check watcher",
+             "",
+             "[Service]",
+             "Type=simple",
+             f"WorkingDirectory={_systemd_escape(str(project))}",
+             f"ExecStart={_systemd_escape(exec_start)}"]
+    if path_env:
+        lines.append(f'Environment="PATH={_systemd_escape(path_env)}"')
+    lines += ["Restart=always",
+              "RestartSec=10",
+              "",
+              "[Install]",
+              "WantedBy=default.target",
+              ""]
+    return "\n".join(lines)
+
+
+def launchd_plist(python: Path, project: Path, root: Path, options: tuple[str, ...] = (),
+                  path_env: str = "") -> str:
     """A launchd agent plist.
 
     `ProgramArguments` is a real argv array, so launchd passes each entry through untouched;
@@ -150,19 +171,99 @@ def launchd_plist(python: Path, project: Path, root: Path) -> str:
     log = str(root / "watcher.log")
     payload = {
         "Label": LAUNCHD_LABEL,
-        "ProgramArguments": watch_command(python, root),
+        "ProgramArguments": watch_command(python, root, options),
         "WorkingDirectory": str(project),
         "RunAtLoad": True,
         "KeepAlive": True,
         "StandardOutPath": log,
         "StandardErrorPath": log,
     }
+    if path_env:
+        payload["EnvironmentVariables"] = {"PATH": path_env}
     return plistlib.dumps(payload, fmt=plistlib.FMT_XML).decode("utf-8")
 
 
-def task_command_line(python: Path, root: Path) -> str:
-    """What Task Scheduler stores as the task's action: one string, every path quoted."""
-    return " ".join([quote(python)] + WATCH_ARGS + [quote(root)])
+def task_command_line(python: Path, root: Path, options: tuple[str, ...] = ()) -> str:
+    """The task's action as one command line, every path quoted (for display and by-hand setup)."""
+    return subprocess.list2cmdline(watch_command(python, root, options))
+
+
+def windows_user() -> str:
+    domain, user = os.environ.get("USERDOMAIN", ""), os.environ.get("USERNAME") or username()
+    return f"{domain}\\{user}" if domain else user
+
+
+def task_xml(python: Path, project: Path, root: Path, options: tuple[str, ...] = (),
+             at_startup: bool = False, user: str = "") -> str:
+    """A Task Scheduler definition, for `schtasks /Create /XML`.
+
+    `schtasks /Create /TR` can't set what a watcher needs, and its defaults are wrong for one:
+      * no "Start in" folder, so the task runs in C:\\Windows\\System32 and Python reports
+        "No module named invoice_check" (this project runs from its folder, it isn't pip-installed);
+      * "stop the task if it runs longer than 3 days", so the watcher silently dies on day 3;
+      * "start only on AC power" and "stop if the computer switches to battery", so on a laptop it
+        never starts, or stops, when unplugged;
+      * no restart if it exits.
+    The XML sets all four. At startup it runs as S4U: whether or not anyone is signed in, with no
+    stored password (which needs an administrator prompt, and gives no access to network drives).
+    """
+    args = subprocess.list2cmdline(watch_command(python, root, options)[1:])
+    user = user or windows_user()
+    if at_startup:
+        trigger = "<BootTrigger><Enabled>true</Enabled></BootTrigger>"
+        logon = "S4U"
+    else:
+        trigger = (f"<LogonTrigger><Enabled>true</Enabled><UserId>{xml_escape(user)}</UserId>"
+                   f"</LogonTrigger>")
+        logon = "InteractiveToken"
+    return f"""<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo>
+    <Description>Invoice payment check watcher</Description>
+  </RegistrationInfo>
+  <Triggers>
+    {trigger}
+  </Triggers>
+  <Principals>
+    <Principal id="Author">
+      <UserId>{xml_escape(user)}</UserId>
+      <LogonType>{logon}</LogonType>
+      <RunLevel>LeastPrivilege</RunLevel>
+    </Principal>
+  </Principals>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <AllowHardTerminate>true</AllowHardTerminate>
+    <StartWhenAvailable>true</StartWhenAvailable>
+    <IdleSettings>
+      <StopOnIdleEnd>false</StopOnIdleEnd>
+      <RestartOnIdle>false</RestartOnIdle>
+    </IdleSettings>
+    <AllowStartOnDemand>true</AllowStartOnDemand>
+    <Enabled>true</Enabled>
+    <Hidden>false</Hidden>
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+    <RestartOnFailure>
+      <Interval>PT1M</Interval>
+      <Count>999</Count>
+    </RestartOnFailure>
+  </Settings>
+  <Actions Context="Author">
+    <Exec>
+      <Command>{xml_escape(str(python))}</Command>
+      <Arguments>{xml_escape(args)}</Arguments>
+      <WorkingDirectory>{xml_escape(str(project))}</WorkingDirectory>
+    </Exec>
+  </Actions>
+</Task>
+"""
+
+
+def task_xml_path() -> Path:
+    """Where the task's XML is kept, so it can be read and re-imported by hand."""
+    return user_data_dir() / "invoice-check-task.xml"
 
 
 @dataclass(frozen=True)
@@ -179,6 +280,8 @@ class Service:
     root: Path
     trigger: str = ""                      # scheduled task trigger: ONLOGON or ONSTART
     notes: tuple[str, ...] = ()
+    options: tuple[str, ...] = ()          # global options carried into the service: --db, --config
+    path_env: str = ""                     # PATH for the service, so it finds `claude` as the user does
 
     @property
     def label(self) -> str:
@@ -197,16 +300,22 @@ class Service:
     @property
     def command(self) -> list[str]:
         """The watcher this service is there to keep running."""
-        return watch_command(self.python, self.root)
+        return watch_command(self.python, self.root, self.options)
+
+    @property
+    def xml_path(self) -> Optional[Path]:
+        """The scheduled task's XML file (Windows only)."""
+        return task_xml_path() if self.os_name == "windows" else None
 
     @property
     def definition(self) -> str:
         if self.os_name == "linux":
-            return systemd_unit(self.python, self.project, self.root)
+            return systemd_unit(self.python, self.project, self.root, self.options, self.path_env)
         if self.os_name == "macos":
-            return launchd_plist(self.python, self.project, self.root)
+            return launchd_plist(self.python, self.project, self.root, self.options, self.path_env)
         if self.os_name == "windows":
-            return task_command_line(self.python, self.root)
+            return task_xml(self.python, self.project, self.root, self.options,
+                            at_startup=self.trigger == "ONSTART")
         return ""
 
     def install_commands(self) -> list[list[str]]:
@@ -216,8 +325,8 @@ class Service:
         if self.os_name == "macos":
             return [["launchctl", "load", "-w", str(self.path)]]
         if self.os_name == "windows":
-            return [["schtasks", "/Create", "/TN", self.label, "/TR", self.definition,
-                     "/SC", self.trigger, "/F"]]
+            return [["schtasks", "/Create", "/TN", self.label, "/XML", str(self.xml_path), "/F"],
+                    ["schtasks", "/Run", "/TN", self.label]]
         return []
 
     def stop_commands(self) -> list[list[str]]:
@@ -259,7 +368,9 @@ class Service:
 
     def by_hand(self) -> list[str]:
         """The same install as the exact thing to do when the installer cannot do it."""
-        lines = [f"  run the watcher yourself: {display(self.command)}"]
+        lines = [f"  run the watcher yourself, from {self.project}: {display(self.command)}"]
+        if self.xml_path is not None:
+            lines.append(f"  save the task definition (shown by --print) as {self.xml_path}, then:")
         if self.path is not None:
             lines.append(f"  put this in {self.path}:")
             lines += [f"      {line}" for line in self.definition.splitlines()]
@@ -290,7 +401,8 @@ def uid() -> int:
 
 
 def build_service(root: Path, python: Optional[Path] = None, project: Optional[Path] = None,
-                  os_name: Optional[str] = None, at_startup: bool = False) -> Service:
+                  os_name: Optional[str] = None, at_startup: bool = False,
+                  options: tuple[str, ...] = (), path_env: Optional[str] = None) -> Service:
     """The service definition for one machine.
 
     `os_name`, `python` and `project` can be passed so the definitions can be examined for an OS
@@ -308,16 +420,19 @@ def build_service(root: Path, python: Optional[Path] = None, project: Optional[P
         else:
             notes.append(f"no pythonw.exe beside {python}: a console window stays open while it runs")
         if at_startup:
-            notes.append("ONSTART runs whether anyone is signed in or not, and needs a command "
-                         "prompt started as an administrator")
+            notes.append("at startup it runs whether anyone is signed in or not; registering it "
+                         "needs a command prompt started as an administrator, and it can't reach "
+                         "mapped network drives (use a local folder or a \\\\server\\share path)")
     elif os_name == "linux":
         notes.append(f"so it also runs when nobody is signed in, run this once: "
                      f"loginctl enable-linger {username()}")
     elif os_name not in ("macos",):
         notes.append(f"this module does not know how to install a service on {os_name} "
                      f"(sys.platform is {sys.platform})")
+    if path_env is None:
+        path_env = os.environ.get("PATH", "") if os_name in ("linux", "macos") else ""
     return Service(os_name, python, project, root, "ONSTART" if at_startup else "ONLOGON",
-                   notes=tuple(notes))
+                   notes=tuple(notes), options=tuple(options), path_env=path_env)
 
 
 # ---------------------------------------------------------------- running --
@@ -371,10 +486,13 @@ def describe(service: Service) -> str:
              f"interpreter : {service.python}"]
     if service.path is not None:
         lines.append(f"definition  : {service.path}")
+    if service.xml_path is not None:
+        lines.append(f"definition  : {service.xml_path}")
+        lines.append(f"command     : {task_command_line(service.python, service.root, service.options)}")
     lines += ["", "-" * 64, service.definition.rstrip("\n"), "-" * 64, "",
               "to install, in this order:"]
-    if service.path is not None:
-        lines.append(f"  write {service.path}")
+    if service.path is not None or service.xml_path is not None:
+        lines.append(f"  write {service.path or service.xml_path}")
     lines += [f"  {display(argv)}" for argv in service.install_commands()]
     lines += ["", "to undo:"]
     lines += [f"  {display(argv)}" for argv in service.stop_commands()]
@@ -403,8 +521,15 @@ def install(service: Service) -> Outcome:
             return Outcome(False, [f"could not write {service.path}: {e}",
                                    "", "instead, do this by hand:", *service.by_hand()])
         lines.append(f"wrote {service.path}")
-    else:
-        lines.append(f"task action : {service.definition}")
+    elif service.xml_path is not None:
+        try:
+            service.xml_path.parent.mkdir(parents=True, exist_ok=True)
+            service.xml_path.write_text(service.definition, encoding="utf-16")   # schtasks wants UTF-16
+        except OSError as e:
+            return Outcome(False, [f"could not write {service.xml_path}: {e}",
+                                   "", "instead, do this by hand:", *service.by_hand()])
+        lines.append(f"task action : {task_command_line(service.python, service.root, service.options)}")
+        lines.append(f"start in    : {service.project}")
     ok, command_lines = report([run(argv) for argv in service.install_commands()])
     lines += ["commands:", *command_lines]
     if not ok:
@@ -457,6 +582,11 @@ def uninstall(service: Service) -> Outcome:
             lines.append(f"FAILED to remove {service.path}: {e}")
     elif service.os_name == "windows":
         deleted = bool(registered)
+        if service.xml_path is not None and service.xml_path.exists():
+            try:
+                service.xml_path.unlink()
+            except OSError:
+                pass
         if registered:
             lines.append(f'deleted the scheduled task "{service.label}"')
         else:

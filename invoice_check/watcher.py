@@ -36,6 +36,8 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import re
+import os
 import logging
 import shutil
 import sqlite3
@@ -378,7 +380,7 @@ def _fallback_report(invoices: list[Path], work: Path, reason: str) -> None:
 
 
 def check_batch(cfg: WatchConfig, invoices: list[Path], work: Path, month: str,
-                run_id: str) -> Path:
+                run_id: str, report: Optional[Path] = None, why: str = "") -> Path:
     """Check one batch of invoice PDFs and write its report into ROOT/reports/.
 
     rules pass -> the agent for whatever the rules can't settle -> decide -> report.
@@ -396,12 +398,139 @@ def check_batch(cfg: WatchConfig, invoices: list[Path], work: Path, month: str,
     except Exception as e:                            # a half-checked batch is reported, not lost
         log.exception("batch %s: stopped part way through", run_id)
         reason = f"checking stopped with an error: {e}"
-    report = cfg.root / "reports" / f"{run_id}_{month}.xlsx"
     if not (work / "report.xlsx").exists():
         _fallback_report(invoices, work, reason or "the batch produced no report")
-    shutil.copy2(work / "report.xlsx", report)
-    log.info("batch %s done in %.1fs: report %s", run_id, time.time() - t0, report)
+    if report is None:
+        report = cfg.root / "reports" / f"{run_id}_{month}.xlsx"
+        shutil.copy2(work / "report.xlsx", report)
+        log.info("batch %s done in %.1fs: report %s", run_id, time.time() - t0, report)
+    else:
+        written = update_report(report, work / "report.xlsx", why)
+        log.info("batch %s re-checked in %.1fs: report updated %s", run_id, time.time() - t0, written)
     return work
+
+
+def _rows(xlsx: Path) -> dict:
+    """{invoice file name: (verdict, message)} from a report.
+
+    Keyed by file, the one thing an invoice keeps whether or not its number could be read: the
+    Details sheet maps vendor + invoice number to the file, and an unread invoice names its file
+    in its message.
+    """
+    from openpyxl import load_workbook
+    try:
+        wb = load_workbook(xlsx, read_only=True)
+        res = list(wb["Results"].iter_rows(values_only=True))
+        det = list(wb["Details"].iter_rows(values_only=True)) if "Details" in wb.sheetnames else []
+    except Exception:
+        return {}
+    if not res:
+        return {}
+    files = {}
+    if det:
+        dh = list(det[0])
+        for r in det[1:]:
+            files[(r[dh.index("Vendor")], r[dh.index("Invoice #")])] = r[dh.index("Invoice file")]
+    hdr = list(res[0])
+    i_inv, i_ven, i_ver, i_msg = (hdr.index(h) for h in ("Invoice #", "Vendor", "Verdict", "Message"))
+    out = {}
+    for r in res[1:]:
+        key = _row_key(r[i_ven], r[i_inv], r[i_msg], files)
+        out[key] = (r[i_ver], r[i_msg])
+    return out
+
+
+def _row_key(vendor, number, message, files: dict) -> str:
+    import re
+    if number:
+        return files.get((vendor, number)) or next(
+            (f for (v, n), f in files.items() if n == number), f"{vendor} {number}")
+    m = re.search(r"Check (.+?\.pdf)", message or "", re.I)
+    return m.group(1) if m else (message or "")
+
+
+def update_report(report: Path, fresh: Path, why: str) -> Path:
+    """Replace a batch's report with its re-checked version, keeping one file per batch.
+
+    The rows that changed are listed on a "Changes" sheet with the time and the reason, under
+    the changes already recorded there, so the report says what it said before and why it moved.
+    If the report can't be replaced (on Windows, because it's open in Excel), the update is written
+    beside it as <name>_updated.xlsx and logged; the next update replaces that file.
+    """
+    from openpyxl import load_workbook
+    from openpyxl.styles import Font, PatternFill
+    old = _rows(report) if report.exists() else {}
+    new = _rows(fresh)
+    history = []
+    if report.exists():
+        try:
+            wb_old = load_workbook(report, read_only=True)
+            if "Changes" in wb_old.sheetnames:
+                history = [r for r in wb_old["Changes"].iter_rows(min_row=2, values_only=True)]
+        except Exception:
+            history = []
+    stamp = datetime.now().strftime("%Y-%m-%d %H:%M")
+    changed = [(stamp, why, k, old.get(k, (None, None))[0] or "(not in report)", v, m)
+               for k, (v, m) in new.items() if old.get(k, (None, None))[0] != v]
+    changed += [(stamp, why, k, v, "(no longer in batch)", m) for k, (v, m) in old.items() if k not in new]
+
+    wb = load_workbook(fresh)
+    ch = wb.create_sheet("Changes")
+    head = ["When", "Why re-checked", "Invoice", "Was", "Now", "Message now"]
+    for j, h in enumerate(head, start=1):
+        c = ch.cell(row=1, column=j, value=h)
+        c.font = Font(name="Arial", size=10, bold=True, color="FFFFFF")
+        c.fill = PatternFill("solid", start_color="1F3864")
+    for i, row in enumerate(history + changed, start=2):
+        for j, v in enumerate(row, start=1):
+            ch.cell(row=i, column=j, value=v).font = Font(name="Arial", size=10)
+    if not history and not changed:
+        ch.cell(row=2, column=1, value=stamp).font = Font(name="Arial", size=10)
+        ch.cell(row=2, column=2, value=why).font = Font(name="Arial", size=10)
+        ch.cell(row=2, column=6, value="re-checked; no verdict changed").font = Font(name="Arial", size=10)
+    for col, w in zip("ABCDEF", (17, 34, 34, 18, 18, 90)):
+        ch.column_dimensions[col].width = w
+
+    # mark the changed invoices on the Results sheet itself
+    res = wb["Results"]
+    hdr = [c.value for c in res[1]]
+    keys = {r[2] for r in changed}
+    files = {}
+    if "Details" in wb.sheetnames:
+        det = list(wb["Details"].iter_rows(values_only=True))
+        dh = list(det[0])
+        files = {(r[dh.index("Vendor")], r[dh.index("Invoice #")]): r[dh.index("Invoice file")] for r in det[1:]}
+    for row in res.iter_rows(min_row=2):
+        vals = {h: c.value for h, c in zip(hdr, row)}
+        key = _row_key(vals["Vendor"], vals["Invoice #"], vals["Message"], files)
+        if key in keys:
+            msg = row[hdr.index("Message")]
+            msg.value = f"[updated {stamp}] {msg.value}"
+
+    tmp = report.with_name(report.stem + ".tmp.xlsx")
+    wb.save(tmp)
+    try:
+        os.replace(tmp, report)
+        side = report.with_name(report.stem + "_updated.xlsx")
+        if side.exists():
+            try:
+                side.unlink()
+            except OSError:
+                pass
+        if changed:
+            log.info("  report %s: %d invoice(s) changed: %s", report.name, len(changed),
+                     "; ".join(f"{c[2]} {c[3]} -> {c[4]}" for c in changed))
+        return report
+    except OSError as e:
+        side = report.with_name(report.stem + "_updated.xlsx")
+        try:
+            os.replace(tmp, side)
+        except OSError:
+            log.error("could not update %s or write %s: %s", report.name, side.name, e)
+            return tmp
+        log.warning("%s is open or locked (%s); the update was written to %s instead. Close the "
+                    "report and the next update will replace it.", report.name, e, side.name)
+        return side
 
 
 def _agents_and_decide(cfg: WatchConfig, invoices: list[Path], work: Path, month: str,
@@ -434,20 +563,93 @@ def _tail(out: str, limit: int = 300) -> str:
     return " ".join(out.split())[-limit:] if out.strip() else "no output"
 
 
+_NAME_PERIOD = re.compile(r"_(\d{2})(\d{2})-(\d{2})(\d{2})(\d{2})(?:\D|$)")
+_TEXT_PERIOD = re.compile(r"(\d{1,2})/(\d{1,2})/(\d{4})\s*(?:-|\u2013|to)\s*(\d{1,2})/(\d{1,2})/(\d{4})")
+
+
+def invoice_month(pdf: Path) -> Optional[str]:
+    """The month an invoice bills for, as YYYY-MM, or None when it can't be told.
+
+    First from the file name's period (`..._1001-103126.pdf` = 1 Oct to 31 Oct 2026), then from a
+    billing period printed on the first page (`10/01/2026 - 10/31/2026`). Only a period inside one
+    month counts. A scanned invoice has no text, so only its file name can tell.
+    """
+    m = _NAME_PERIOD.search(pdf.name)
+    if m:
+        sm, _sd, em, _ed, yy = (int(g) for g in m.groups())
+        if 1 <= em <= 12 and sm == em:
+            return f"{2000 + yy:04d}-{em:02d}"
+    try:
+        import fitz
+        with fitz.open(pdf) as doc:
+            text = doc[0].get_text() if doc.page_count else ""
+    except Exception:
+        return None
+    for g in _TEXT_PERIOD.finditer(text):
+        sm, _sd, sy, em, _ed, ey = (int(x) for x in g.groups())
+        if (sm, sy) == (em, ey) and 1 <= em <= 12:
+            return f"{ey:04d}-{em:02d}"
+    return None
+
+
+def loaded_months(db: Path) -> set[str]:
+    if not db.exists():
+        return set()
+    con = sqlite3.connect(db)
+    try:
+        return {r[0] for r in con.execute("SELECT DISTINCT month FROM timesheet_loads")}
+    except sqlite3.OperationalError:
+        return set()
+    finally:
+        con.close()
+
+
 def process_invoices(cfg: WatchConfig, now: float) -> Optional[Path]:
+    """Check the invoices that have landed, each batch against the month it bills for.
+
+    Invoices for a month whose timesheet hasn't been loaded wait in the inbox (logged once) and are
+    checked as soon as it arrives, so the order files are dropped in doesn't change any verdict.
+    An invoice whose month can't be told is checked against the newest loaded month, as before.
+    """
     ready, busy = ready_files(cfg, "invoices", now)
     if not ready or busy:
         return None                                   # wait until the whole batch has landed
-    month = cfg.month or newest_month(cfg.db)
-    if not month:
+    newest = newest_month(cfg.db)
+    if not (cfg.month or newest):
         key = ("no-month", tuple(ready))
         if key not in cfg._warned:
             cfg._warned.add(key)
             log.error("%d invoice(s) waiting: no timesheet loaded yet. Drop the ATT Time Report in "
                       "inbox/timesheets.", len(ready))
         return None
+    have = loaded_months(cfg.db)
+    groups: dict[str, list[Path]] = {}
+    for pdf in ready:
+        billed = cfg.month or invoice_month(pdf)
+        if billed is None:
+            key = ("unknown-month", pdf)
+            if key not in cfg._warned:
+                cfg._warned.add(key)
+                log.warning("%s: couldn't tell which month it bills for; checking it against %s",
+                            pdf.name, newest)
+            billed = newest
+        if billed not in have:
+            key = ("waiting", billed, pdf)
+            if key not in cfg._warned:
+                cfg._warned.add(key)
+                log.info("%s waits for the %s timesheet (loaded: %s). It will be checked as soon as "
+                         "that arrives in inbox/timesheets.", pdf.name, billed, ", ".join(sorted(have)))
+            continue
+        groups.setdefault(billed, []).append(pdf)
 
-    run_id = datetime.now().strftime("%Y%m%d-%H%M%S")
+    last = None
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    for n, (month, files) in enumerate(sorted(groups.items())):
+        last = _check_new_batch(cfg, files, month, stamp if n == 0 else f"{stamp}-{n + 1}")
+    return last
+
+
+def _check_new_batch(cfg: WatchConfig, ready: list[Path], month: str, run_id: str) -> Path:
     work = cfg.root / "runs" / run_id
     batch = _move(ready, work / "invoices", cfg)
     log.info("batch %s: %d invoice(s), checking against timesheet month %s", run_id, len(batch), month)
@@ -494,6 +696,7 @@ def recheck_stale(cfg: WatchConfig) -> Optional[Path]:
     for month in stale:
         for batch in [b for b in batches if b.get("month") == month]:
             run_id = f"{batch['run_id']}-recheck-{datetime.now().strftime('%H%M%S')}"
+            report = cfg.root / "reports" / f"{batch['run_id']}_{month}.xlsx"
             work = cfg.root / "runs" / run_id
             src = cfg.root / "processed" / "invoices" / batch["run_id"]
             if not src.exists():
@@ -504,7 +707,8 @@ def recheck_stale(cfg: WatchConfig) -> Optional[Path]:
             invoices = sorted((work / "invoices").glob("*.pdf"))
             if not invoices:
                 continue
-            check_batch(cfg, invoices, work, month, run_id)
+            check_batch(cfg, invoices, work, month, run_id, report=report,
+                        why=f"{month} timesheet or work orders changed")
             last = work
             batch["fingerprint"] = reference_fingerprint(cfg.db, month)
     for month in stale:

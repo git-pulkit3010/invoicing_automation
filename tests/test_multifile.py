@@ -257,7 +257,7 @@ def test_an_unreadable_date_is_superseded_by_a_later_file_for_that_person(con, t
     timesheet.store(con, tmp_path / "month.xlsx")
     assert con.execute("SELECT COUNT(*) FROM timesheet_days WHERE day IS NULL").fetchone()[0] == 1
 
-    load(con, tmp_path / "jordan.xlsx", [dict(JORDAN, days=OCT[:3])])
+    load(con, tmp_path / "jordan.xlsx", [dict(JORDAN, days=OCT[:3])], banner="HOURS: 10/1/2026 - 10/3/2026")
     assert con.execute("SELECT COUNT(*) FROM timesheet_days WHERE day IS NULL").fetchone()[0] == 0, \
         "a row the new file speaks for survived because its own date was unreadable"
     assert con.execute("SELECT COUNT(*) FROM timesheet_days WHERE attuid='jl001'").fetchone()[0] == \
@@ -348,10 +348,35 @@ def test_a_second_file_can_still_not_wipe_rows_written_by_the_old_version(tmp_pa
     c = connect(db)
     timesheet.store(c, make_timesheet(tmp_path / "v2.xlsx", 2026, 10,
                                       [{"attuid": "jl001", "first": "JORDAN", "last": "LEE",
-                                        "days": [date(2026, 10, 1)], "hours": 5}]))
+                                        "days": [date(2026, 10, 1)], "hours": 5}],
+                                      banner="HOURS: 10/1/2026 - 10/1/2026"))
     days = {r[0]: r[1] for r in c.execute(
         "SELECT day, regular_hours FROM timesheet_days WHERE attuid='jl001' AND day IS NOT NULL")}
     assert days["2026-10-01"] == "5", "the day the new file covered was not replaced"
     assert days["2026-10-02"] == "8", "a day the new file never mentioned was overwritten"
     assert c.execute("SELECT COUNT(*) FROM timesheet_loads").fetchone()[0] == 2
     c.close()
+
+
+# ------------------------------------------------- corrections that remove days --
+def test_a_corrected_month_wide_file_removes_a_day_that_should_not_be_there(con, tmp_path):
+    """The overpayment case: the first report had a day Jordan didn't work. The corrected report
+    for the month leaves it out, and that day must go, or the invoice for it still matches."""
+    load(con, tmp_path / "month.xlsx", [JORDAN, TOMAS])
+    assert hours_for(con, "jl001") == Decimal(152)
+    load(con, tmp_path / "month-v2.xlsx", [dict(JORDAN, days=OCT[:18]), TOMAS])
+    assert hours_for(con, "jl001") == Decimal(144)
+    assert hours_for(con, "tb006") == Decimal(160)
+
+
+def test_a_one_person_correction_for_the_month_removes_that_persons_extra_days(con, tmp_path):
+    load(con, tmp_path / "month.xlsx", [JORDAN, TOMAS, MAYA])
+    load(con, tmp_path / "tomas-fixed.xlsx", [dict(TOMAS, days=OCT[:15])])
+    assert (hours_for(con, "jl001"), hours_for(con, "tb006"), hours_for(con, "mr002")) == \
+        (Decimal(152), Decimal(120), Decimal(136))
+
+
+def test_a_weekly_file_only_replaces_its_own_week(con, tmp_path):
+    load(con, tmp_path / "month.xlsx", [JORDAN])
+    load(con, tmp_path / "week1-fix.xlsx", [dict(JORDAN, days=OCT[:3])], banner="HOURS: 10/1/2026 - 10/7/2026")
+    assert hours_for(con, "jl001") == Decimal(152 - 2 * 8)        # first week had 5 days, now 3

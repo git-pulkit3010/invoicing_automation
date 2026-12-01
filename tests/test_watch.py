@@ -121,7 +121,7 @@ def test_a_second_drop_is_a_new_batch_and_nothing_runs_twice(root, tmp_path):
     assert scan_once(cfg_for(root)) is None                               # nothing new: no run
     time.sleep(1.1)                                                       # run ids are per second
     s2 = tmp_path / "s2"; s2.mkdir()
-    make_invoice(s2 / "Northwind Systems_Jordan Lee_1101-113026.pdf", "Northwind Systems LLC", "NW-4418",
+    make_invoice(s2 / "Northwind Systems_Jordan Lee_1001-103126_v2.pdf", "Northwind Systems LLC", "NW-4418",
                  [("Jordan Lee", "152", "90.00", "$13,680.00")], "$13,680.00")
     shutil.move(str(next(s2.glob("*.pdf"))), root / "inbox" / "invoices")
     second = scan_once(cfg_for(root))
@@ -182,11 +182,15 @@ def test_no_agent_mode(root, tmp_path):
     assert calls(root) == []
 
 
-def test_a_batch_that_breaks_still_leaves_a_report(root, tmp_path):
+def test_a_batch_that_breaks_still_leaves_a_report(root, tmp_path, monkeypatch):
     """A batch taken out of the inbox always leaves a report; it may never vanish silently."""
+    import invoice_check.watcher as w
     drop_reference(root, tmp_path / "staging")
+    scan_once(cfg_for(root))
+    real = w._cli
+    monkeypatch.setattr(w, "_cli", lambda *a: (2, "simulated failure") if "fast" in map(str, a) else real(*a))
     drop_invoices(root, tmp_path / "staging")
-    run = scan_once(cfg_for(root, month="2026-11"))            # a month that was never loaded
+    run = scan_once(cfg_for(root))
     assert run is not None
     reports = list((root / "reports").glob("*.xlsx"))
     assert len(reports) == 1, "the batch left no report behind"
@@ -212,3 +216,34 @@ def test_watch_loop_picks_up_files_as_they_arrive(root, tmp_path):
         stop.set(); t.join(10)
     assert batches, "the watcher never processed the batch"
     assert (batches[0] / "report.xlsx").exists()
+
+
+def test_invoices_for_a_month_without_a_timesheet_wait_for_it(root, tmp_path, caplog):
+    """November invoices never get checked against October's hours: they wait for November."""
+    import logging
+    caplog.set_level(logging.INFO, logger="invoice_check.watch")
+    drop_reference(root, tmp_path / "s1")
+    scan_once(cfg_for(root))                                              # October loaded
+    s2 = tmp_path / "s2"; s2.mkdir()
+    make_invoice(s2 / "Northwind Systems_Jordan Lee_1101-113026.pdf", "Northwind Systems LLC", "NW-11",
+                 [("Jordan Lee", "160", "90.00", "$14,400.00")], "$14,400.00", period="11/01/2026 - 11/30/2026")
+    shutil.move(str(next(s2.glob("*.pdf"))), root / "inbox" / "invoices")
+    assert scan_once(cfg_for(root)) is None
+    assert "waits for the 2026-11 timesheet" in caplog.text
+    assert list((root / "inbox" / "invoices").glob("*.pdf")), "the invoice left the inbox unchecked"
+    nov = [d for d in weekdays(2026, 11)][:20]
+    make_timesheet(s2 / "ATT Time Report Nov.xlsx", 2026, 11, [dict(PEOPLE[0], days=nov)])
+    shutil.move(str(s2 / "ATT Time Report Nov.xlsx"), root / "inbox" / "timesheets")
+    run = scan_once(cfg_for(root))
+    assert run is not None
+    assert results(run / "report.xlsx")["NW-11"]["Verdict"] == "MATCH"   # 160 h of November
+    assert list((root / "reports").glob("*_2026-11.xlsx"))
+
+
+def test_the_billing_month_is_read_from_the_name_then_the_text(tmp_path):
+    from invoice_check.watcher import invoice_month
+    assert invoice_month(Path("Vendor_Name_1001-103126.pdf")) == "2026-10"
+    p = make_invoice(tmp_path / "plain name.pdf", "Northwind Systems LLC", "NW-1",
+                     [("Jordan Lee", "8", "90.00", "$720.00")], "$720.00", period="11/01/2026 - 11/30/2026")
+    assert invoice_month(p) == "2026-11"
+    assert invoice_month(make_scan(tmp_path / "scan.pdf")) is None      # no text: can't tell

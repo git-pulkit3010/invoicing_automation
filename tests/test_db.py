@@ -56,12 +56,11 @@ def test_monthly_hours_view(con, tmp_path):
 def test_a_second_file_replaces_only_its_own_rows(con, tmp_path):
     """The month is the union of the files that loaded it, not whichever arrived last.
 
-    A file speaks for the (attuid, day) pairs it contains and for nothing else, so a one-person
-    file cannot erase the other contractors, and cannot even erase the days of its own person that
-    it does not mention.
+    A file speaks for the people in it over the dates its banner covers, so a one-person file
+    for the first week cannot erase the other contractors, nor its own person's later weeks.
     """
     first = load(con, tmp_path)
-    second = load(con, tmp_path,
+    second = load(con, tmp_path, banner="HOURS: 10/1/2026 - 10/7/2026",
                   ppl=[{"attuid": "jl001", "first": "JORDAN", "last": "LEE", "days": OCT[:5]}])
 
     rows = {r["day"]: r["source_sha256"] for r in con.execute(

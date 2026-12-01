@@ -327,7 +327,11 @@ def test_case_3_a_corrected_timesheet_still_rechecks(root, tmp_path):
          root / "inbox" / "timesheets")
     assert scan_once(cfg_for(root)) is not None, "a corrected timesheet did not trigger a re-check"
 
-    assert reports(root) > before, "no second report was written"
+    assert reports(root) == before, "the re-check wrote a second report instead of updating the first"
+    from openpyxl import load_workbook
+    changes = list(load_workbook(sorted((root / "reports").glob("*.xlsx"))[-1])["Changes"]
+                   .iter_rows(min_row=2, values_only=True))
+    assert changes and changes[-1][3] == "MATCH" and changes[-1][4] != "MATCH", changes
     current = reference_fingerprint(root / "recon.db", "2026-10")
     assert current != fingerprint, "the corrected hours did not change the fingerprint"
     assert load_state(root)["fingerprints"]["2026-10"] == current, "the new fingerprint was not stored"
@@ -373,3 +377,29 @@ def test_the_first_load_of_a_month_is_logged_as_loaded(root, tmp_path, caplog):
     with caplog.at_level(logging.INFO, logger="invoice_check.watch"):
         setup_matched_invoice(root, tmp_path / "s1")
     assert "timesheet loaded:" in caplog.text and "data unchanged" not in caplog.text
+
+
+def test_an_open_report_gets_its_update_beside_it_and_the_next_update_replaces_it(root, tmp_path, monkeypatch):
+    """On Windows a report open in Excel can't be replaced: the update must not be lost."""
+    import os as _os
+    from invoice_check import watcher as w
+    setup_matched_invoice(root, tmp_path / "s1")
+    report = next((root / "reports").glob("*.xlsx"))
+    real_replace = _os.replace
+
+    def locked(src, dst):
+        if Path(dst) == report:
+            raise PermissionError(13, "The process cannot access the file", str(dst))
+        return real_replace(src, dst)
+    monkeypatch.setattr(w.os, "replace", locked)
+    time.sleep(1.1)
+    drop(staged_timesheet(tmp_path / "s2", CORRECTED, "ATT Time Report Oct v2.xlsx"),
+         root / "inbox" / "timesheets")
+    scan_once(cfg_for(root))
+    side = report.with_name(report.stem + "_updated.xlsx")
+    assert side.exists(), "the update was lost because the report was open"
+    assert "MATCH" not in newest_verdicts(root).values()
+
+    monkeypatch.setattr(w.os, "replace", real_replace)               # report closed again
+    w.update_report(report, side, "test")
+    assert not side.exists(), "the side copy stayed after the report could be replaced"

@@ -11,8 +11,8 @@ OS notes (this is where the old POSIX-only code broke on Windows):
     on Windows and strip the quotes ourselves.
   * On Windows a command is often `claude.cmd` / `claude.exe`; `subprocess` needs
     the extension and the full path, which `shutil.which` gives us.
-  * The agent is given the prompt on stdin as well as in the command line, so a
-    command that doesn't take a prompt argument still works.
+  * The prompt goes where the command asks for it ({prompt}); a command without
+    {prompt} gets it on stdin. Never both: Claude Code would read it twice.
 """
 
 from __future__ import annotations
@@ -80,6 +80,25 @@ def build_argv(template: list[str], prompt: str, work: Path, project: Path) -> l
         argv.append(arg)
     return argv
 
+def prompt_channel(template: list[str], argv: list[str], prompt: str, shell: bool) -> tuple[list[str], str]:
+    """Send the prompt exactly once: as the argument the template asks for, or else on stdin.
+
+    Sending it both ways made Claude Code read it twice (stdin is added to the prompt). And through
+    cmd.exe (an npm-installed `claude.cmd` on Windows) an argument is cut at its first line break
+    and its quotes are re-read, so there the prompt argument is dropped and stdin carries it;
+    `claude -p` reads its prompt from stdin when none is given.
+    """
+    takes_arg = any("{prompt}" in t for t in template)
+    if takes_arg and not shell:
+        return argv, ""
+    if takes_arg:
+        keep = [a for t, a in zip(template, argv) if "{prompt}" not in t]
+        if keep and keep[-1] == "--":
+            keep.pop()
+        return keep, prompt
+    return argv, prompt
+
+
 def run_agent(template: list[str], prompt: str, work: Path, project: Path,
               timeout: float = 600.0, cwd: Optional[Path] = None) -> AgentResult:
     """Run the agent once and report what happened.
@@ -96,9 +115,10 @@ def run_agent(template: list[str], prompt: str, work: Path, project: Path,
     argv = [exe] + argv[1:]
     # A .cmd/.bat on Windows has to go through the command interpreter.
     shell = sys.platform == "win32" and exe.lower().endswith((".cmd", ".bat"))
+    argv, stdin = prompt_channel(template, argv, prompt, shell)
     try:
         proc = subprocess.run(argv, capture_output=True, text=True, timeout=timeout,
-                              cwd=str(cwd or work), shell=shell, input=prompt,
+                              cwd=str(cwd or work), shell=shell, input=stdin,
                               env={**os.environ, "PYTHONIOENCODING": "utf-8"})
     except subprocess.TimeoutExpired:
         return AgentResult(False, f"agent timed out after {timeout:.0f}s")

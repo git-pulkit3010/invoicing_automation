@@ -396,7 +396,14 @@ def _service(a):
     decide it the same way `watch` decides it - one answer for "which folder am I watching".
     """
     from .service import build_service
-    return build_service(_settings(a).root, at_startup=getattr(a, "at_startup", False))
+    settings = _settings(a)
+    # the service starts with almost no environment, so the database and config file this
+    # command was run with are written into its command line, as absolute paths
+    options = ["--db", str(Path(settings.db).absolute())]
+    if getattr(a, "config", None):
+        options += ["--config", str(Path(a.config).absolute())]
+    return build_service(Path(settings.root).absolute(), at_startup=getattr(a, "at_startup", False),
+                         options=tuple(options))
 
 
 def cmd_install(a, con=None) -> int:
