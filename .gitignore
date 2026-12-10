@@ -1,7 +1,11 @@
 # Real invoices, work orders, timesheets and run outputs never go into git.
 data/
 work/
-dist/
+# The dist/ folder is scratch space (unpacked skill trees, the big bundle with the
+# installer), so it stays out of git - except the one zip we ship: the complete
+# skill with the trial data, so a tester gets everything from a single download.
+dist/*
+!dist/invoice-check-skill-with-data.zip
 *.pdf
 *.xlsx
 *.db
