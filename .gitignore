@@ -1,6 +1,7 @@
 # Real invoices, work orders, timesheets and run outputs never go into git.
 data/
 work/
+dist/
 *.pdf
 *.xlsx
 *.db

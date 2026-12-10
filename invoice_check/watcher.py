@@ -41,6 +41,7 @@ import os
 import logging
 import shutil
 import sqlite3
+import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -124,6 +125,16 @@ def ready_files(cfg: WatchConfig, kind: str, now: float) -> tuple[list[Path], bo
         else:
             busy = True
     return ready, busy
+
+
+def inbox_pending(root: Path) -> int:
+    """How many wanted files sit in the inboxes, settled or not (a copy in progress counts)."""
+    n = 0
+    for kind in KINDS:
+        d = root / "inbox" / kind
+        if d.is_dir():
+            n += sum(1 for p in d.iterdir() if _wanted(p, kind))
+    return n
 
 
 def _readable(p: Path) -> bool:
@@ -717,6 +728,75 @@ def recheck_stale(cfg: WatchConfig) -> Optional[Path]:
     return last
 
 
+# ---------------------------------------------------------------------- lock --
+#: One watcher per root. The service, a terminal `watch`, and a session-hook once-pass can all
+#: exist on one machine; two of them working the same inbox would split a batch in half or move
+#: a file out from under the other. The lock is a pid file: a live pid means "someone is on it",
+#: a dead one (crash, power cut) is stale and taken over.
+LOCK_FILE = "watcher.lock"
+
+
+def pid_alive(pid: int) -> bool:
+    """Whether a process exists. os.kill(pid, 0) is POSIX-only: on Windows signal 0 would
+    *terminate* the process, so there the check is OpenProcess with query-only rights."""
+    if pid <= 0:
+        return False
+    if sys.platform == "win32":
+        import ctypes
+        kernel32 = ctypes.windll.kernel32
+        handle = kernel32.OpenProcess(0x1000, False, pid)   # PROCESS_QUERY_LIMITED_INFORMATION
+        if not handle:
+            return False
+        kernel32.CloseHandle(handle)
+        return True
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:                               # exists, owned by someone else
+        return True
+    return True
+
+
+def lock_holder(root: Path) -> Optional[int]:
+    """The pid of the watcher currently working this root, or None (no lock, or a stale one)."""
+    try:
+        pid = int(json.loads((root / LOCK_FILE).read_text(encoding="utf-8"))["pid"])
+    except (OSError, ValueError, KeyError, TypeError, json.JSONDecodeError):
+        return None
+    return pid if pid_alive(pid) else None
+
+
+def acquire_lock(root: Path) -> bool:
+    """Take the lock for this process. False when a live watcher already holds it."""
+    path = root / LOCK_FILE
+    for attempt in (1, 2):
+        try:
+            fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        except FileExistsError:
+            if lock_holder(root) is not None or attempt == 2:
+                return False
+            try:                                          # stale: its owner is gone
+                path.unlink()
+            except OSError:
+                return False
+            continue
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump({"pid": os.getpid(), "started": datetime.now().isoformat(timespec="seconds")}, f)
+        return True
+    return False
+
+
+def release_lock(root: Path) -> None:
+    """Give the lock back, but only if this process still owns it."""
+    path = root / LOCK_FILE
+    try:
+        if int(json.loads(path.read_text(encoding="utf-8"))["pid"]) == os.getpid():
+            path.unlink()
+    except (OSError, ValueError, KeyError, TypeError, json.JSONDecodeError):
+        pass
+
+
 # ---------------------------------------------------------------------- loop --
 def scan_once(cfg: WatchConfig, now: Optional[float] = None) -> Optional[Path]:
     now = time.time() if now is None else now
@@ -726,18 +806,47 @@ def scan_once(cfg: WatchConfig, now: Optional[float] = None) -> Optional[Path]:
 
 
 def watch(cfg: WatchConfig, stop: Optional[threading.Event] = None, once: bool = False,
-          on_batch: Optional[Callable[[Path], None]] = None) -> None:
+          on_batch: Optional[Callable[[Path], None]] = None,
+          drain: bool = False, drain_seconds: float = 600.0) -> None:
+    """Watch the inbox. once: one scan, then exit. drain: keep scanning until the inbox is
+    empty (waiting for files to settle), then exit; drain_seconds caps the wait so invoices
+    blocked on a missing timesheet don't keep a hook-started run alive forever."""
     ensure_layout(cfg.root)
+    stop = stop or threading.Event()
+    if not acquire_lock(cfg.root):
+        if once or drain:                             # a short run yields to whoever is on it
+            log.info("another watcher (pid %s) is already handling %s; nothing to do here",
+                     lock_holder(cfg.root), cfg.root)
+            return
+        # a resident watcher waits instead of exiting: the holder is usually a short once-pass
+        # (from the session hook), and exiting would leave the service dead until the next logon
+        log.info("another watcher (pid %s) is handling %s; waiting for it to finish",
+                 lock_holder(cfg.root), cfg.root)
+        while not stop.is_set() and not acquire_lock(cfg.root):
+            stop.wait(cfg.interval)
+        if stop.is_set():
+            return
     log.info("watching %s (every %ss, files must be unchanged for %ss); database %s; agent: %s",
              cfg.root / "inbox", cfg.interval, cfg.settle, cfg.db, cfg.agent_cmd or "off")
-    stop = stop or threading.Event()
-    while not stop.is_set():
-        try:
-            batch = scan_once(cfg)
-            if batch and on_batch:
-                on_batch(batch)
-        except Exception:                               # keep watching whatever happens to one batch
-            log.exception("unexpected error; the watcher keeps running")
-        if once:
-            return
-        stop.wait(cfg.interval)
+    t0 = time.time()
+    try:
+        while not stop.is_set():
+            try:
+                batch = scan_once(cfg)
+                if batch and on_batch:
+                    on_batch(batch)
+            except Exception:                           # keep watching whatever happens to one batch
+                log.exception("unexpected error; the watcher keeps running")
+            if once:
+                return
+            if drain:
+                left = inbox_pending(cfg.root)
+                if left == 0:
+                    return
+                if time.time() - t0 > drain_seconds:
+                    log.info("drain: %d file(s) still waiting after %.0fs (a missing timesheet?); "
+                             "leaving them for the next run", left, drain_seconds)
+                    return
+            stop.wait(cfg.interval)
+    finally:
+        release_lock(cfg.root)

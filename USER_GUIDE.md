@@ -78,6 +78,12 @@ If the watcher is **not running**, files you drop into the inbox simply wait the
 
 ## 4. Setting it up (once)
 
+> **Use Claude Code? You can skip this whole section.** Ask the person who set this up for the
+> `invoice-check-skill.zip`, unzip it into your Claude skills folder (`~/.claude/skills/`, on
+> Windows `C:\Users\you\.claude\skills\`), and tell Claude: *"set up invoice checking"*. It does
+> every step below for you, asks where you want the folders, and can also tell you about new
+> reports whenever you open Claude. The rest of this guide works the same either way.
+
 ### Step 1 — Open a terminal in the project folder
 
 - **Windows**: right-click the project folder → *Open in Terminal* (or *Open with → Windows Terminal*).
@@ -429,6 +435,11 @@ systemctl --user enable --now invoice-check
 
 **On any computer**, if you would rather it run every few minutes than all the time, schedule
 `python -m invoice_check watch --once` instead — cron on Linux/macOS, Task Scheduler on Windows.
+
+**If you use Claude Code**, there is a second trigger you can add once:
+`python -m invoice_check hook-install`. From then on, whenever you open Claude, it checks the
+inbox in the background and tells you if a new report is waiting — so even without the service,
+opening Claude is enough to get your files checked. `hook-install --remove` takes it back out.
 
 ---
 

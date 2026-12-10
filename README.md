@@ -128,6 +128,11 @@ python -m invoice_check $DB expected ab1234 --month 2026-10
 python -m invoice_check install                      # --root DIR picks the folder, --print only shows
 python -m invoice_check status                       # registered? running? one line
 python -m invoice_check uninstall                    # removes the service, keeps the data
+
+# as a Claude Code skill (see "As a Claude Code skill")
+python -m invoice_check session-hook                 # what Claude is told at session start (silent when nothing is new)
+python -m invoice_check hook-install                 # register the SessionStart hook in Claude's settings
+                                                     # --print only shows, --remove takes it out
 ```
 
 `decide` exits 0 only when every invoice is MATCH, 1 when any is MISMATCH or REVIEW_REQUIRED, and 2 on a data
@@ -217,8 +222,13 @@ shared/invoice-check/
   REVIEW_REQUIRED, "could not be read automatically". Nothing is guessed, and the log and
   `runs/<run>/agent_logs/` say why.
 - Options: `--month 2026-10` (default: newest loaded timesheet), `--interval`, `--settle`, `--agent-workers`
-  (default 4), `--agent-timeout` (default 600 s), `--record`, `--no-recheck`, and `--once`
-  (handle what's waiting, then exit).
+  (default 4), `--agent-timeout` (default 600 s), `--record`, `--no-recheck`, `--once`
+  (one scan, then exit — for scheduled runs), and `--drain` (keep scanning until the inbox is
+  empty, waiting for files to settle, then exit; gives up after 10 minutes on files that can't
+  progress, e.g. invoices waiting for a timesheet that hasn't arrived).
+- **One watcher per folder.** A pid lock (`watcher.lock`) keeps two watchers from working the
+  same inbox: a `--once`/`--drain` run yields to a running watcher, and a resident watcher waits
+  for a short run to finish instead of exiting. A lock left by a crash is taken over automatically.
 
 ### The agent is any program, on any OS
 
@@ -302,6 +312,38 @@ It polls the folders rather than relying on OS file events, so it works the same
 network shares, and needs no extra package. Timing on the October batch: report 2 seconds after the files
 settled (plus the agent time for scanned invoices).
 
+## As a Claude Code skill
+
+For an end user who works through Claude Code rather than a terminal, the whole thing ships as
+one self-contained skill zip:
+
+```bash
+python scripts/build_skill.py            # -> dist/invoice-check-skill.zip (code only, never data)
+```
+
+The zip holds one folder, `invoice-check/`, that unzips into `~/.claude/skills/` (or a project's
+`.claude/skills/`). It carries the engine, the rules extractor, the extraction prompt,
+[`SKILL.md`](SKILL.md) and the user guide. The user then tells Claude *"set up invoice checking"*
+and the skill walks the agent through everything: venv + dependencies inside the skill folder,
+a watched folder the user chooses (e.g. `Desktop\Invoice Check`), `install` for the background
+watcher, and `hook-install` for the session hook. From then on the daily routine is unchanged:
+drop files in, open the report — or ask Claude.
+
+Two triggers, one inbox, no always-on machine needed:
+
+- **The watcher service** runs whenever the machine is on and logged in. Files dropped while
+  it is off wait safely and are processed at the next logon.
+- **The session hook** (`session_hook.py`, registered by `hook-install` into Claude Code's
+  `~/.claude/settings.json`) runs whenever the user opens Claude: if files are waiting and no
+  watcher holds the lock, it starts a detached `watch --drain` in the background; if a report
+  appeared since the last session, it tells Claude the verdict counts so they can be relayed
+  without being asked. Nothing pending and nothing new → silent, no tokens spent.
+
+`hook-install --print` shows the exact settings entry without writing; `--remove` takes it out;
+`--settings FILE` targets another settings file. The hook command is the venv's Python plus
+`session_hook.py`, so it works from any working directory. The hook always exits 0 — a problem
+with the invoice check never blocks a Claude session.
+
 ## Database
 
 | Table / view | Holds |
@@ -328,7 +370,7 @@ git-ignored. Tests use invented data only:
 
 ```bash
 pip install -r requirements-dev.txt
-python -m pytest            # 197 tests, about 70 s
+python -m pytest            # 241 tests, about 25 s
 ```
 
 `vendor/pulkit/` is the extractor from Pulkit's invoice-reconciliation skill, copied unchanged

@@ -22,6 +22,12 @@ Leave it running
   uninstall [--print]                              stop it and delete what install wrote
   status                                           is it registered, and is it running?
 
+As a Claude Code skill
+  session-hook                      what Claude is told at session start: flush the inbox in the
+                                    background, surface new reports; silent when nothing is new
+  hook-install [--print] [--remove] [--settings F]  register (or take out) the SessionStart hook
+                                    in Claude Code's settings.json
+
 Exit codes: decide returns 0 only if every invoice is GO; 1 otherwise; 2 = usage or data error.
 install / uninstall / status return 0 when the service ended up as asked, 1 when it did not.
 """
@@ -324,7 +330,10 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--record", action="store_true", help="save decisions (duplicate-approval check)")
     s.add_argument("--no-recheck", action="store_true",
                    help="don't re-check earlier invoices when the timesheet or a work order changes")
-    s.add_argument("--once", action="store_true", help="handle what is waiting, then exit (for scheduled runs)")
+    s.add_argument("--once", action="store_true", help="one scan, then exit (for scheduled runs)")
+    s.add_argument("--drain", action="store_true",
+                   help="keep scanning until the inbox is empty (files must still settle), then exit; "
+                        "gives up after 10 minutes on files that can't progress, e.g. a missing timesheet")
     s = add("decide", cmd_decide); s.add_argument("--work", type=Path, required=True)
     s.add_argument("--month", required=True, help="timesheet month to check against, YYYY-MM")
     s.add_argument("--record", action="store_true", help="save decisions (enables the duplicate-approval check)")
@@ -343,6 +352,14 @@ def build_parser() -> argparse.ArgumentParser:
                         "running anything")
     s = add("uninstall", cmd_uninstall, needs_db=False)
     s = add("status", cmd_status, needs_db=False)
+
+    s = add("session-hook", cmd_session_hook, needs_db=False)
+    s = add("hook-install", cmd_hook_install, needs_db=False)
+    s.add_argument("--settings", type=Path, default=None,
+                   help="Claude Code settings file (default: ~/.claude/settings.json)")
+    s.add_argument("--print", action="store_true", dest="show",
+                   help="show the entry without writing anything")
+    s.add_argument("--remove", action="store_true", help="take the hook back out")
     return p
 
 
@@ -383,7 +400,7 @@ def cmd_watch(a, con=None) -> int:
                       agent_timeout=a.agent_timeout if a.agent_timeout is not None else settings.agent_timeout,
                       record=a.record or settings.record, recheck=not a.no_recheck)
     try:
-        watch(cfg, once=a.once or settings.once)
+        watch(cfg, once=a.once or settings.once, drain=a.drain)
     except KeyboardInterrupt:
         logging.getLogger("invoice_check.watch").info("stopped")
     return 0
@@ -431,6 +448,36 @@ def cmd_status(a, con=None) -> int:
     return 0 if outcome.ok else 1
 
 
+def cmd_session_hook(a, con=None) -> int:
+    """Print what Claude should know at session start; never fail into the session."""
+    from .hook import session_hook
+    try:
+        text = session_hook(_settings(a))
+    except Exception:
+        return 0
+    if text:
+        print(text)
+    return 0
+
+
+def cmd_hook_install(a, con=None) -> int:
+    from .hook import claude_settings_file, hook_command, register_hook, remove_hook
+    from .watcher import PROJECT
+    path = a.settings or claude_settings_file()
+    if a.remove:
+        print(remove_hook(path))
+        return 0
+    settings = _settings(a)
+    command = hook_command(Path(sys.executable), PROJECT, settings.config_file)
+    if a.show:
+        print(f"would add to {path}:")
+        print(json.dumps({"hooks": {"SessionStart": [
+            {"hooks": [{"type": "command", "command": command, "timeout": 60}]}]}}, indent=2))
+        return 0
+    print(register_hook(path, command))
+    return 0
+
+
 def _settings(a) -> Settings:
     """The settings for this run: config file + environment + command-line flags."""
     overrides = {"db": a.db}
@@ -446,7 +493,13 @@ def _settings(a) -> Settings:
 
 def main(argv=None) -> int:
     a = build_parser().parse_args(argv)
-    settings = _settings(a)
+    try:
+        settings = _settings(a)
+    except ValueError as e:
+        if getattr(a, "cmd", None) == "session-hook":
+            return 0                          # a broken config must never fail into a Claude session
+        print(f"error: {e}", file=sys.stderr)
+        return 2
     if a.db is None:
         a.db = settings.db
     if getattr(a, "cmd", None) == "watch" and a.root is None:
