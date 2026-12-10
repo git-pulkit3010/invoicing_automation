@@ -85,6 +85,16 @@ def test_new_report_announced_once(settings):
     assert "1 MATCH" in hook.session_hook(settings, spawn=lambda s: None)
 
 
+def test_ledger_is_not_a_batch_report(settings):
+    report = make_report(settings.root)
+    led = settings.root / "reports" / "LEDGER.xlsx"
+    led.write_bytes(b"x")
+    later = time.time() + 100
+    os.utime(led, (later, later))                      # newer than any batch report
+    text = hook.session_hook(settings, spawn=lambda s: None)
+    assert report.name in text and "LEDGER" not in text
+
+
 def test_hook_command_quotes_paths(tmp_path):
     cmd = hook.hook_command(tmp_path / "py", tmp_path / "skill")
     assert f'"{tmp_path / "py"}"' in cmd

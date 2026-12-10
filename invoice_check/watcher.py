@@ -416,8 +416,16 @@ def check_batch(cfg: WatchConfig, invoices: list[Path], work: Path, month: str,
         shutil.copy2(work / "report.xlsx", report)
         log.info("batch %s done in %.1fs: report %s", run_id, time.time() - t0, report)
     else:
-        written = update_report(report, work / "report.xlsx", why)
-        log.info("batch %s re-checked in %.1fs: report updated %s", run_id, time.time() - t0, written)
+        report = update_report(report, work / "report.xlsx", why)
+        log.info("batch %s re-checked in %.1fs: report updated %s", run_id, time.time() - t0, report)
+    # the ledger is folded from the report at the path the user will actually open, so its
+    # Report column always names a file that exists; a ledger problem never fails the batch
+    from .ledger import LEDGER_NAME
+    from .ledger import update as update_ledger
+    try:
+        update_ledger(cfg.root / LEDGER_NAME, report, month)
+    except Exception as e:
+        log.error("batch %s: ledger NOT updated (%s); the batch report itself is complete", run_id, e)
     return work
 
 
@@ -555,7 +563,7 @@ def _agents_and_decide(cfg: WatchConfig, invoices: list[Path], work: Path, month
         log.info("  agent | %s | %s", name, outcome)
     t2 = time.time()
 
-    args = ["--db", cfg.db, "decide", "--work", work, "--month", month]
+    args = ["--db", cfg.db, "decide", "--work", work, "--month", month, "--no-ledger"]
     if cfg.record:
         args.append("--record")
     code, out = _cli(*args)

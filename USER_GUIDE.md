@@ -37,6 +37,7 @@ There are **three folders you put things in**, and **one folder you open**:
 | You open this | What you get |
 | --- | --- |
 | `reports/` | One Excel file per batch, with a row per invoice saying **Pay / Don't pay / Needs review**. |
+| `LEDGER.xlsx` | One file listing **every invoice ever checked** and its current verdict, with a History tab recording every change. This is the "where do we stand?" file. |
 
 Everything else (`runs/`, `processed/`, `watcher.log`) is the tool's own working space. You never
 need to open it, but `watcher.log` is where you look if something seems to have gone wrong.
@@ -211,6 +212,20 @@ The Excel file has three tabs. You only need the first one.
 | **MATCH** — "Yes, pay $13,680.00: 152 hrs × $90.00 = $13,680.00, matches the timesheet and work order." | The hours, the rate and the amount all agree with the timesheet and the work order. | **Pay it.** |
 | **MISMATCH** — "No: invoice bills 168 hrs, timesheet shows 160 hrs (difference 8)" | The invoice disagrees with the record. Every reason is listed. | **Do not pay.** Send it back to the consultant or investigate. |
 | **REVIEW_REQUIRED** — "No, needs review: work order for Maya Rao expired on 2026-03-31" | Something is missing or uncertain — an expired work order, a scanned invoice, overtime, a name that matches two people. | **A person must look.** The message says exactly what is needed. |
+
+### The ledger — every invoice, one file
+
+Each batch report covers the invoices of that batch. **`LEDGER.xlsx`**, sitting beside the
+`reports/` folder, covers everything: one row per invoice per month with its **current** verdict,
+the amount, the plain-English message, which report it came from, and when it was first checked
+and last updated. Newest month on top.
+
+When a corrected timesheet or a new work order changes a verdict, the ledger row is updated —
+and the change is written to the **History** tab (when, which invoice, what it was, what it is
+now, which report caused it). Nothing is ever silently overwritten: the ledger is the payment
+evidence for the whole folder, month after month. If it is open in Excel when an update comes,
+the update is written beside it as `LEDGER_updated.xlsx` and folded in next time, exactly like
+the batch reports.
 
 **If you see REVIEW_REQUIRED, the tool is not saying "no".** It is saying "I could not prove this
 one either way, here is what I am missing". The most common reasons and what fixes them:

@@ -57,6 +57,12 @@ invoice PDFs ─► 1 convert ─► 2 rules read ─► 3 verify ────�
 
    The same results are also written as Markdown, CSV and JSON.
 
+   Every report is also folded into **`ROOT/LEDGER.xlsx`**, the cumulative ledger: one row per
+   invoice per month with its current verdict, amount, message, which report it came from and
+   when it was first checked and last updated. A verdict change never overwrites silently - it is
+   appended to the ledger's **History** sheet, so the file is a complete record of what was
+   decided and what moved. A manual `decide` writes its ledger beside the `--xlsx` report.
+
 | Check | When it fails |
 | --- | --- |
 | hours x rate = line amount on every line | MISMATCH |
@@ -118,6 +124,7 @@ python -m invoice_check $DB wo-set 4 --attuid ab1234    # link by hand (e.g. two
 python -m invoice_check $DB fast data/invoices --work work/2026-10 --month 2026-10
 #   agent: for each entry in work/2026-10/agent_queue.json, write work/2026-10/extracted/<name>.json
 python -m invoice_check $DB decide --work work/2026-10 --month 2026-10 [--record] [--xlsx results/2026-10.xlsx]
+#   decide also updates the cumulative ledger: LEDGER.xlsx beside the Excel report (--ledger picks another)
 
 # lookups (add --json for machine-readable output)
 python -m invoice_check $DB who "Name On Invoice" --vendor "Vendor"
@@ -193,6 +200,7 @@ shared/invoice-check/
   inbox/work_orders/    drop new or renewed work orders (.pdf)    -> added to the database
   inbox/invoices/       drop invoices (.pdf)                      -> checked as one batch
   reports/              <run>_<month>.xlsx for every batch        <- open this
+  LEDGER.xlsx           every invoice ever checked: current verdict + History of every change
   runs/<run>/           Markdown, extractions, agent logs, report.md/.csv/.json
   processed/            originals, moved here once handled
   watcher_state.json    what was checked and against which data

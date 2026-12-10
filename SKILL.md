@@ -50,7 +50,10 @@ outside this folder (config file, scheduler, Claude settings).
 - **"Check now" / "anything waiting?"**: `PY -m invoice_check watch --drain` (foreground;
   waits for dropped files to settle, checks them, exits when the inbox is empty). If the
   watcher service is running it already does this on its own — a drain run simply yields to it.
-- **"Status"**: `PY -m invoice_check status`, plus the newest `ROOT/reports/*.xlsx`.
+- **"Status"**: `PY -m invoice_check status`, plus the newest `ROOT/reports/*.xlsx`. For
+  "where do we stand overall?", read `ROOT/LEDGER.xlsx` instead: one row per invoice ever
+  checked (current verdict, amount, message, report), newest month on top, with a History
+  sheet of every verdict change. Never edit the ledger; it is updated from reports only.
 - **Relay results**: read the newest report's **Results** sheet with the venv's openpyxl
   (write a small script file and run it with PY; columns: Verdict, Pay?, Message, Vendor,
   Invoice #, Consultant). Reply in a few lines: counts and amounts per verdict, then each

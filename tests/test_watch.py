@@ -27,6 +27,13 @@ TRUTH = {
         "period_start": "2026-10-01", "period_end": "2026-10-31", "currency": "USD",
         "lines": [{"consultant": "Tomas Berg", "hours": "160", "rate": "70.00", "amount": "11200.00"}],
         "total": "11200.00", "subtotal": None, "notes": "scanned"},
+    # Northwind settles by rules when the hours match; it only reaches the agent when a corrected
+    # timesheet turns the agreement into a difference the rules must not guess about (see the ledger test)
+    "Northwind Systems_Jordan Lee_1001-103126.pdf": {
+        "vendor": "Northwind Systems LLC", "invoice_number": "NW-4417", "invoice_date": "2026-11-05",
+        "period_start": "2026-10-01", "period_end": "2026-10-31", "currency": "USD",
+        "lines": [{"consultant": "Jordan Lee", "hours": "152", "rate": "90.00", "amount": "13680.00"}],
+        "total": "13680.00", "subtotal": None},
 }
 
 FAKE_AGENT = textwrap.dedent('''
@@ -112,6 +119,43 @@ def test_drop_everything_and_get_a_report(root, tmp_path):
     assert len(list((root / "processed" / "invoices").rglob("*.pdf"))) == 2
     assert len(list((root / "processed" / "timesheets").rglob("*.xlsx"))) == 1
     assert len(list((root / "processed" / "work_orders").rglob("*.pdf"))) == 2
+
+
+def test_ledger_tracks_batches_and_rechecks(root, tmp_path):
+    from invoice_check.ledger import LEDGER_NAME
+    drop_reference(root, tmp_path / "staging")
+    drop_invoices(root, tmp_path / "staging")
+    scan_once(cfg_for(root))
+    led = root / LEDGER_NAME                                          # beside reports/, not inside it
+
+    def rows():
+        ws = load_workbook(led)["Ledger"]
+        hdr = [c.value for c in ws[1]]
+        return {r[hdr.index("Invoice file")]: dict(zip(hdr, r))
+                for r in ws.iter_rows(min_row=2, values_only=True)}
+
+    assert led.exists()
+    assert len(rows()) == 2
+    assert rows()["Northwind Systems_Jordan Lee_1001-103126.pdf"]["Verdict"] == "MATCH"
+    # the Report column names the file the user opens, not the run-internal copy
+    assert rows()["Northwind Systems_Jordan Lee_1001-103126.pdf"]["Report"].endswith("_2026-10.xlsx")
+
+    # a corrected timesheet takes a day off Jordan: the re-check flips MATCH -> MISMATCH,
+    # the ledger row follows and the change lands in History
+    s = tmp_path / "corrected"
+    s.mkdir()
+    shorter = [{"attuid": "jl001", "first": "JORDAN", "last": "LEE", "days": OCT[:18]},
+               {"attuid": "tb006", "first": "TOMAS", "last": "BERG", "days": OCT[:20]}]
+    make_timesheet(s / "ATT Time Report Oct v2.xlsx", 2026, 10, shorter)
+    shutil.move(str(s / "ATT Time Report Oct v2.xlsx"), root / "inbox" / "timesheets")
+    scan_once(cfg_for(root))
+    assert rows()["Northwind Systems_Jordan Lee_1001-103126.pdf"]["Verdict"] == "MISMATCH"
+    hs = load_workbook(led)["History"]
+    hdr = [c.value for c in hs[1]]
+    hist = [dict(zip(hdr, r)) for r in hs.iter_rows(min_row=2, values_only=True) if any(r)]
+    changed = [h for h in hist if h["Invoice file"] == "Northwind Systems_Jordan Lee_1001-103126.pdf"]
+    assert len(changed) == 1
+    assert (changed[0]["Was"], changed[0]["Now"]) == ("MATCH", "MISMATCH")
 
 
 def test_a_second_drop_is_a_new_batch_and_nothing_runs_twice(root, tmp_path):

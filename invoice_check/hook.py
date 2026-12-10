@@ -47,7 +47,9 @@ def hook_command(python: Path, project: Path, config: Optional[Path] = None) -> 
 
 
 def latest_report(root: Path) -> Optional[Path]:
-    reports = list((root / "reports").glob("*.xlsx")) if (root / "reports").is_dir() else []
+    from .ledger import LEDGER_NAME
+    reports = ([p for p in (root / "reports").glob("*.xlsx") if p.name != LEDGER_NAME]
+               if (root / "reports").is_dir() else [])
     return max(reports, key=lambda p: p.stat().st_mtime) if reports else None
 
 

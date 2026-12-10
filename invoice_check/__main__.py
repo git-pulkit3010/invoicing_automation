@@ -43,6 +43,7 @@ from pathlib import Path
 
 from . import queries, report, timesheet, workorders
 from .agent import DEFAULT_AGENT_CMD
+from .ledger import LEDGER_NAME, update as update_ledger
 from .common import fmt_money, fmt_num
 from .config import (Settings, default_config_file, describe_environment, load_settings,
                      write_config_file)
@@ -274,11 +275,24 @@ def cmd_decide(a, con) -> int:
     xlsx = a.xlsx or (a.work / "report.xlsx")
     report.to_xlsx(decisions, ts, errors, xlsx)
 
+    # the ledger is updated from the report that was just written, so the two can't disagree;
+    # a ledger problem never changes the decision outcome. The watcher passes --no-ledger and
+    # folds the ledger itself, once the report is at the path the user will actually open.
+    written = None
+    if not a.no_ledger:
+        ledger_path = a.ledger or Path(xlsx).parent / LEDGER_NAME
+        try:
+            written = update_ledger(ledger_path, xlsx, a.month)
+        except Exception as e:
+            print(f"warning: ledger not updated ({e}); the report itself is complete", file=sys.stderr)
+
     for d in decisions:
         print(f"{d.decision:15} {d.vendor[:28]:28} {d.invoice_number:16} {fmt_money(d.total):>12}  {d.summary}")
     for e in errors:
         print(f"ERROR  {e}")
     print(f"\nReport: {a.work / 'report.md'} (+ .csv, .json)\nExcel:  {xlsx}")
+    if written is not None:
+        print(f"Ledger: {written}")
     return 0 if decisions and not errors and all(d.decision == GO for d in decisions) else 1
 
 
@@ -338,6 +352,10 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--month", required=True, help="timesheet month to check against, YYYY-MM")
     s.add_argument("--record", action="store_true", help="save decisions (enables the duplicate-approval check)")
     s.add_argument("--xlsx", type=Path, help="where to write the Excel results (default WORK/report.xlsx)")
+    s.add_argument("--ledger", type=Path,
+                   help="cumulative ledger to update (default: LEDGER.xlsx beside the Excel results)")
+    s.add_argument("--no-ledger", action="store_true",
+                   help="don't update a ledger (the watcher does it itself, from the final report)")
     s = add("config", cmd_config, needs_db=False)
     s.add_argument("--write", action="store_true", help="write a config file with the current settings")
 
