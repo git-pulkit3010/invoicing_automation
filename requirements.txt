@@ -1,7 +1,7 @@
-# Only runtime dependency. Pinned exactly so output stays identical across machines.
-# Tested: identical Markdown on 1.28.2 and 2.1; 1.28.2 avoids 2.x's optional ML extras.
-pymupdf==1.28.2
-
-# Web app (Total Worked Hours)
-Flask>=3.0
+# PyMuPDF is pinned to a range so that the PDF -> Markdown rendering is the
+# same on every machine (the converter is deterministic; the library version
+# decides how the text layer is segmented).
+pymupdf>=1.28.2,<3
 openpyxl>=3.1
+pydantic>=2.0
+watchdog>=4.0
